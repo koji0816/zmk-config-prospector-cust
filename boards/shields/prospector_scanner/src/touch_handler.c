@@ -5,6 +5,7 @@
  */
 
 #include "touch_handler.h"
+#include "display_settings.h"
 #include "events/swipe_gesture_event.h"
 // Message queue removed - using ZMK event system for thread-safe architecture
 
@@ -15,13 +16,16 @@ __attribute__((weak)) bool display_settings_is_interacting(void) {
 
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
-#include <zephyr/input/input.h>
-#include <zephyr/dt-bindings/input/input-event-codes.h>  // INPUT_KEY_DOWN, etc.
 #include <zephyr/logging/log.h>
-#include <lvgl.h>
-#include <zmk/event_manager.h>
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
+
+#if IS_ENABLED(CONFIG_PROSPECTOR_TOUCH_ENABLED)
+
+#include <zephyr/input/input.h>
+#include <zephyr/dt-bindings/input/input-event-codes.h>  // INPUT_KEY_DOWN, etc.
+#include <lvgl.h>
+#include <zmk/event_manager.h>
 
 #define TOUCH_NODE DT_NODELABEL(touch_sensor)
 
@@ -29,21 +33,25 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #error "Touch sensor device tree node not found"
 #endif
 
+/* Physical CST816S touch coordinate bounds (240x280 native portrait panel) */
+#define TOUCH_PANEL_MAX_X 239
+#define TOUCH_PANEL_MAX_Y 279
+
 // Swipe gesture detection settings
-#define SWIPE_THRESHOLD 30  // Minimum pixels for valid swipe (adjusted for 180° rotated display)
+#define SWIPE_THRESHOLD 30  // Minimum pixels for valid swipe
 
 // Touch event state
 static struct touch_event_data last_event = {0};
 static touch_event_callback_t registered_callback = NULL;
-static bool touch_active = false;
+static volatile bool touch_active = false;
 static bool prev_touch_active = false;  // Track previous state to detect touch start
 
 // LVGL input device
 static lv_indev_t *lvgl_indev = NULL;
 
-// Current touch coordinates (accumulated from INPUT_ABS_X/Y events)
-static uint16_t current_x = 0;
-static uint16_t current_y = 0;
+// Current touch coordinates (accumulated from INPUT_ABS_X/Y events, read by LVGL thread)
+static volatile uint16_t current_x = 0;
+static volatile uint16_t current_y = 0;
 static bool x_updated = false;
 static bool y_updated = false;
 
@@ -67,10 +75,116 @@ static bool swipe_already_raised = false;
 #define DOUBLE_TAP_INTERVAL_MS 350 /* Max interval between two taps */
 static int64_t last_tap_time = 0;
 
+/* ========== Rotation-Aware Coordinate & Gesture Transforms ========== */
+
+/* Map native CST816S touch point (0..239 x 0..279) to logical display coords */
+static void touch_transform_point(uint16_t raw_x, uint16_t raw_y,
+                                  int32_t *out_x, int32_t *out_y) {
+    int32_t logical_x;
+    int32_t logical_y;
+    int32_t max_x;
+    int32_t max_y;
+
+#if PROSPECTOR_EFFECTIVE_ROTATION == 0
+    logical_x = (int32_t)raw_x;
+    logical_y = (int32_t)raw_y;
+    max_x = TOUCH_PANEL_MAX_X;
+    max_y = TOUCH_PANEL_MAX_Y;
+#elif PROSPECTOR_EFFECTIVE_ROTATION == 90
+    logical_x = (int32_t)raw_y;
+    logical_y = TOUCH_PANEL_MAX_X - (int32_t)raw_x;
+    max_x = TOUCH_PANEL_MAX_Y;
+    max_y = TOUCH_PANEL_MAX_X;
+#elif PROSPECTOR_EFFECTIVE_ROTATION == 180
+    logical_x = TOUCH_PANEL_MAX_X - (int32_t)raw_x;
+    logical_y = TOUCH_PANEL_MAX_Y - (int32_t)raw_y;
+    max_x = TOUCH_PANEL_MAX_X;
+    max_y = TOUCH_PANEL_MAX_Y;
+#elif PROSPECTOR_EFFECTIVE_ROTATION == 270
+    logical_x = TOUCH_PANEL_MAX_Y - (int32_t)raw_y;
+    logical_y = (int32_t)raw_x;
+    max_x = TOUCH_PANEL_MAX_Y;
+    max_y = TOUCH_PANEL_MAX_X;
+#else
+#error "Unsupported PROSPECTOR_EFFECTIVE_ROTATION (expected 0, 90, 180, or 270)"
+#endif
+
+    if (logical_x < 0) {
+        logical_x = 0;
+    } else if (logical_x > max_x) {
+        logical_x = max_x;
+    }
+
+    if (logical_y < 0) {
+        logical_y = 0;
+    } else if (logical_y > max_y) {
+        logical_y = max_y;
+    }
+
+    *out_x = logical_x;
+    *out_y = logical_y;
+}
+
+/* Map native CST816S delta (raw_dx, raw_dy) to logical display delta */
+static void touch_transform_delta(int16_t raw_dx, int16_t raw_dy,
+                                  int16_t *out_dx, int16_t *out_dy) {
+#if PROSPECTOR_EFFECTIVE_ROTATION == 0
+    *out_dx = raw_dx;
+    *out_dy = raw_dy;
+#elif PROSPECTOR_EFFECTIVE_ROTATION == 90
+    *out_dx = raw_dy;
+    *out_dy = (int16_t)(-raw_dx);
+#elif PROSPECTOR_EFFECTIVE_ROTATION == 180
+    *out_dx = (int16_t)(-raw_dx);
+    *out_dy = (int16_t)(-raw_dy);
+#elif PROSPECTOR_EFFECTIVE_ROTATION == 270
+    *out_dx = (int16_t)(-raw_dy);
+    *out_dy = raw_dx;
+#else
+#error "Unsupported PROSPECTOR_EFFECTIVE_ROTATION (expected 0, 90, 180, or 270)"
+#endif
+}
+
+/* Map CST816S hardware gesture direction (panel native 0 deg) to rotated direction */
+static enum swipe_direction touch_transform_hw_gesture(enum swipe_direction raw_dir) {
+#if PROSPECTOR_EFFECTIVE_ROTATION == 0
+    return raw_dir;
+#elif PROSPECTOR_EFFECTIVE_ROTATION == 90
+    switch (raw_dir) {
+        case SWIPE_DIRECTION_UP:    return SWIPE_DIRECTION_LEFT;
+        case SWIPE_DIRECTION_DOWN:  return SWIPE_DIRECTION_RIGHT;
+        case SWIPE_DIRECTION_LEFT:  return SWIPE_DIRECTION_DOWN;
+        case SWIPE_DIRECTION_RIGHT: return SWIPE_DIRECTION_UP;
+        default:                    return raw_dir;
+    }
+#elif PROSPECTOR_EFFECTIVE_ROTATION == 180
+    switch (raw_dir) {
+        case SWIPE_DIRECTION_UP:    return SWIPE_DIRECTION_DOWN;
+        case SWIPE_DIRECTION_DOWN:  return SWIPE_DIRECTION_UP;
+        case SWIPE_DIRECTION_LEFT:  return SWIPE_DIRECTION_RIGHT;
+        case SWIPE_DIRECTION_RIGHT: return SWIPE_DIRECTION_LEFT;
+        default:                    return raw_dir;
+    }
+#elif PROSPECTOR_EFFECTIVE_ROTATION == 270
+    switch (raw_dir) {
+        case SWIPE_DIRECTION_UP:    return SWIPE_DIRECTION_RIGHT;
+        case SWIPE_DIRECTION_DOWN:  return SWIPE_DIRECTION_LEFT;
+        case SWIPE_DIRECTION_LEFT:  return SWIPE_DIRECTION_UP;
+        case SWIPE_DIRECTION_RIGHT: return SWIPE_DIRECTION_DOWN;
+        default:                    return raw_dir;
+    }
+#else
+#error "Unsupported PROSPECTOR_EFFECTIVE_ROTATION (expected 0, 90, 180, or 270)"
+#endif
+}
+
 // Helper function to raise swipe gesture event (thread-safe)
 // Uses ZMK event system - listener runs in main thread, safe for LVGL
 static void raise_swipe_event(enum swipe_direction direction) {
-    const char *dir_name[] = {"UP", "DOWN", "LEFT", "RIGHT"};
+    static const char *const dir_name[] = {"UP", "DOWN", "LEFT", "RIGHT", "DOUBLE_TAP"};
+    const char *name = (direction >= 0 && (size_t)direction < ARRAY_SIZE(dir_name))
+                           ? dir_name[direction]
+                           : "UNKNOWN";
 
     // Cooldown check - prevent rapid consecutive swipes that cause freeze
     int64_t now = k_uptime_get();
@@ -87,7 +201,8 @@ static void raise_swipe_event(enum swipe_direction direction) {
     }
 
     last_swipe_time = now;
-    LOG_INF("Raising ZMK swipe event: %s", dir_name[direction]);
+    ARG_UNUSED(name);
+    LOG_INF("Raising ZMK swipe event: %s", name);
 
     // Use ZMK event system - thread-safe, listener runs in main thread
     // No message queue needed - ZMK event manager handles synchronization
@@ -110,35 +225,35 @@ static void touch_input_callback(struct input_event *evt, void *user_data) {
 
     switch (evt->code) {
         case INPUT_KEY_DOWN:
-            // CST816S hardware gesture: Swipe DOWN detected
+            // CST816S hardware gesture: native DOWN -> rotated logical direction
             if (evt->value == 1) {
-                LOG_INF("HW GESTURE: Swipe DOWN");
+                LOG_INF("HW GESTURE: raw DOWN (rot=%d)", PROSPECTOR_EFFECTIVE_ROTATION);
                 swipe_already_raised = true;
-                raise_swipe_event(SWIPE_DIRECTION_DOWN);
+                raise_swipe_event(touch_transform_hw_gesture(SWIPE_DIRECTION_DOWN));
             }
             break;
 
         case INPUT_KEY_UP:
             if (evt->value == 1) {
-                LOG_INF("HW GESTURE: Swipe UP");
+                LOG_INF("HW GESTURE: raw UP (rot=%d)", PROSPECTOR_EFFECTIVE_ROTATION);
                 swipe_already_raised = true;
-                raise_swipe_event(SWIPE_DIRECTION_UP);
+                raise_swipe_event(touch_transform_hw_gesture(SWIPE_DIRECTION_UP));
             }
             break;
 
         case INPUT_KEY_LEFT:
             if (evt->value == 1) {
-                LOG_INF("HW GESTURE: Swipe LEFT");
+                LOG_INF("HW GESTURE: raw LEFT (rot=%d)", PROSPECTOR_EFFECTIVE_ROTATION);
                 swipe_already_raised = true;
-                raise_swipe_event(SWIPE_DIRECTION_LEFT);
+                raise_swipe_event(touch_transform_hw_gesture(SWIPE_DIRECTION_LEFT));
             }
             break;
 
         case INPUT_KEY_RIGHT:
             if (evt->value == 1) {
-                LOG_INF("HW GESTURE: Swipe RIGHT");
+                LOG_INF("HW GESTURE: raw RIGHT (rot=%d)", PROSPECTOR_EFFECTIVE_ROTATION);
                 swipe_already_raised = true;
-                raise_swipe_event(SWIPE_DIRECTION_RIGHT);
+                raise_swipe_event(touch_transform_hw_gesture(SWIPE_DIRECTION_RIGHT));
             }
             break;
 
@@ -146,21 +261,24 @@ static void touch_input_callback(struct input_event *evt, void *user_data) {
             // Store X coordinate
             current_x = (uint16_t)evt->value;
             x_updated = true;
-            LOG_DBG("X: %d", current_x);
+            LOG_DBG("X: %d", (int)current_x);
             break;
 
         case INPUT_ABS_Y:
             // Store Y coordinate
             current_y = (uint16_t)evt->value;
             y_updated = true;
-            LOG_DBG("Y: %d", current_y);
+            LOG_DBG("Y: %d", (int)current_y);
             break;
 
-        case INPUT_BTN_TOUCH:
+        case INPUT_BTN_TOUCH: {
             // Touch state changed
-            touch_active = (evt->value != 0);
+            bool is_active = (evt->value != 0);
+            uint16_t x_snap = current_x;
+            uint16_t y_snap = current_y;
+            touch_active = is_active;
             LOG_DBG("BTN_TOUCH event: value=%d, prev_active=%d, new_active=%d",
-                    evt->value, prev_touch_active, touch_active);
+                    evt->value, prev_touch_active, is_active);
 
             // Wait for coordinates to be updated
             if (!x_updated || !y_updated) {
@@ -168,43 +286,42 @@ static void touch_input_callback(struct input_event *evt, void *user_data) {
             }
 
             // Update last event with complete coordinates
-            last_event.x = current_x;
-            last_event.y = current_y;
-            last_event.touched = touch_active;
+            last_event.x = x_snap;
+            last_event.y = y_snap;
+            last_event.touched = is_active;
             last_event.timestamp = k_uptime_get_32();
 
-            // Detect touch start (false → true transition)
-            bool touch_started = touch_active && !prev_touch_active;
+            // Detect touch start (false -> true transition)
+            bool touch_started = is_active && !prev_touch_active;
 
-            LOG_DBG("🔍 Touch state: touch_active=%d, prev_touch_active=%d, touch_started=%d",
-                    touch_active, prev_touch_active, touch_started);
+            LOG_DBG("Touch state: touch_active=%d, prev_touch_active=%d, touch_started=%d",
+                    is_active, prev_touch_active, touch_started);
 
             if (touch_started) {
                 // Touch DOWN - record start position and clear duplicate flag
-                swipe_state.start_x = current_x;
-                swipe_state.start_y = current_y;
+                swipe_state.start_x = (int16_t)x_snap;
+                swipe_state.start_y = (int16_t)y_snap;
                 swipe_state.start_time = k_uptime_get();
                 swipe_state.in_progress = true;
                 swipe_already_raised = false;  // Clear for new touch sequence
 
-                LOG_DBG("Touch DOWN at (%d, %d)", current_x, current_y);
+                LOG_DBG("Touch DOWN at (%d, %d)", x_snap, y_snap);
 
                 // Reset coordinate update flags for next touch
                 x_updated = false;
                 y_updated = false;
-            } else if (touch_active) {
+            } else if (is_active) {
                 // Touch is being held (dragging) - just log current position (reduced logging)
-                LOG_DBG("Dragging at (%d, %d)", current_x, current_y);
+                LOG_DBG("Dragging at (%d, %d)", x_snap, y_snap);
             } else {
                 // Touch UP - Software swipe or tap detection
                 if (!swipe_already_raised && swipe_state.in_progress) {
-                    int16_t raw_dx = current_x - swipe_state.start_x;
-                    int16_t raw_dy = current_y - swipe_state.start_y;
+                    int16_t raw_dx = (int16_t)x_snap - swipe_state.start_x;
+                    int16_t raw_dy = (int16_t)y_snap - swipe_state.start_y;
+                    int16_t dx = 0;
+                    int16_t dy = 0;
 
-                    // COORDINATE TRANSFORM for rotated display
-                    // Touch Y → Display X (direct), Touch X → Display Y (inverted)
-                    int16_t dx = raw_dy;   // X: direct mapping
-                    int16_t dy = -raw_dx;  // Y: inverted
+                    touch_transform_delta(raw_dx, raw_dy, &dx, &dy);
 
                     int16_t abs_dx = (dx < 0) ? -dx : dx;
                     int16_t abs_dy = (dy < 0) ? -dy : dy;
@@ -242,8 +359,9 @@ static void touch_input_callback(struct input_event *evt, void *user_data) {
             }
 
             // Update previous state for next event
-            prev_touch_active = touch_active;
+            prev_touch_active = is_active;
             break;
+        }
 
         default:
             LOG_DBG("Unknown input event: type=%d, code=%d, value=%d", evt->type, evt->code, evt->value);
@@ -255,38 +373,32 @@ static void touch_input_callback(struct input_event *evt, void *user_data) {
 INPUT_CALLBACK_DEFINE(DEVICE_DT_GET(TOUCH_NODE), touch_input_callback, NULL);
 
 // LVGL input device read callback (LVGL 9 API)
-// COORDINATE TRANSFORM:
-// - Touch panel physical: 240 x 280 (portrait)
-// - Display logical: 280 x 240 (landscape, rotated 90° via ST7789V mdac)
-// - Touch Y (0-279) → Display X (0-279) - direct mapping, NO inversion
-// - Touch X (0-239) → Display Y (239-0) - inverted
+// Transforms physical CST816S (240x280) coordinates according to PROSPECTOR_EFFECTIVE_ROTATION.
 static void lvgl_input_read(lv_indev_t *indev, lv_indev_data_t *data) {
     ARG_UNUSED(indev);
 
-    // Transform coordinates: swap X/Y axes
-    // Touch panel Y axis maps to display X axis (direct, no inversion)
-    // Touch panel X axis maps to display Y axis (inverted)
-    int32_t logical_x = current_y;           // Direct mapping
-    int32_t logical_y = 239 - current_x;     // Inverted
+    /* Snapshot cross-thread volatile state once per read */
+    uint16_t raw_x = current_x;
+    uint16_t raw_y = current_y;
+    bool pressed = touch_active;
 
-    // Clamp to valid range
-    if (logical_x < 0) logical_x = 0;
-    if (logical_x > 279) logical_x = 279;
-    if (logical_y < 0) logical_y = 0;
-    if (logical_y > 239) logical_y = 239;
+    int32_t logical_x = 0;
+    int32_t logical_y = 0;
+    touch_transform_point(raw_x, raw_y, &logical_x, &logical_y);
 
     data->point.x = logical_x;
     data->point.y = logical_y;
-    data->state = touch_active ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    data->state = pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 
     // Debug: Log when LVGL reads touch state (reduced frequency)
     static uint32_t last_log_time = 0;
     uint32_t now = k_uptime_get_32();
-    if (now - last_log_time > 500 || touch_active) {
-        LOG_DBG("LVGL read: raw(%d,%d) -> logical(%d,%d) state=%s",
-                current_x, current_y,
+    if (now - last_log_time > 500 || pressed) {
+        LOG_DBG("LVGL read (rot=%d): raw(%d,%d) -> logical(%d,%d) state=%s",
+                PROSPECTOR_EFFECTIVE_ROTATION,
+                raw_x, raw_y,
                 (int)data->point.x, (int)data->point.y,
-                touch_active ? "PRESSED" : "RELEASED");
+                pressed ? "PRESSED" : "RELEASED");
         last_log_time = now;
     }
 }
@@ -299,10 +411,9 @@ int touch_handler_init(void) {
         return -ENODEV;
     }
 
-    LOG_INF("Touch handler initialized: CST816S on I2C");
+    LOG_INF("Touch handler initialized: CST816S on I2C (rotation=%d deg)",
+            PROSPECTOR_EFFECTIVE_ROTATION);
     LOG_INF("Touch panel size: 240x280 (Waveshare 1.69\" Round LCD)");
-    LOG_INF("✅ Using ZMK event system for thread-safe LVGL operations");
-    LOG_INF("⚠️ LVGL indev will be registered later by scanner_display.c");
 
     return 0;
 }
@@ -323,19 +434,20 @@ int touch_handler_register_lvgl_indev(void) {
     lv_indev_set_type(lvgl_indev, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(lvgl_indev, lvgl_input_read);
 
-    LOG_INF("LVGL input device registered for touch events");
+    LOG_INF("LVGL input device registered for touch events (rotation=%d deg)",
+            PROSPECTOR_EFFECTIVE_ROTATION);
 
     return 0;
 }
 
 int touch_handler_register_callback(touch_event_callback_t callback) {
     if (!callback) {
-        LOG_ERR("❌ Callback is NULL!");
+        LOG_ERR("Callback is NULL");
         return -EINVAL;
     }
 
     registered_callback = callback;
-    LOG_INF("✅ Touch callback registered successfully: callback=%p", (void*)callback);
+    LOG_INF("Touch callback registered successfully: callback=%p", (void *)callback);
 
     return 0;
 }
@@ -352,3 +464,25 @@ int touch_handler_get_last_event(struct touch_event_data *event) {
     *event = last_event;
     return 0;
 }
+
+#else /* !CONFIG_PROSPECTOR_TOUCH_ENABLED */
+
+int touch_handler_init(void) {
+    return 0;
+}
+
+int touch_handler_register_lvgl_indev(void) {
+    return -ENOTSUP;
+}
+
+int touch_handler_register_callback(touch_event_callback_t callback) {
+    ARG_UNUSED(callback);
+    return -ENOTSUP;
+}
+
+int touch_handler_get_last_event(struct touch_event_data *event) {
+    ARG_UNUSED(event);
+    return -ENODATA;
+}
+
+#endif /* CONFIG_PROSPECTOR_TOUCH_ENABLED */

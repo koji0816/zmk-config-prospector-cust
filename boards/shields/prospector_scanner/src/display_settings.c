@@ -13,6 +13,7 @@
  *   "prosp/channel"     - scanner channel (uint8_t)
  *   "prosp/layout"      - layout style (uint8_t)
  *   "prosp/batviz"      - scanner battery visibility (bool)
+ *   "prosp/palette"     - color palette index (uint8_t, 0..3)
  */
 
 #include "display_settings.h"
@@ -65,6 +66,17 @@ static uint8_t scanner_channel =
 static uint8_t layout_style = 2; /* PROSPECTOR_LAYOUT_OPERATOR = 2 */
 
 static bool battery_visible = IS_ENABLED(CONFIG_PROSPECTOR_BATTERY_SUPPORT);
+
+#define PROSPECTOR_PALETTE_MAX 3
+
+static uint8_t color_palette =
+#ifdef CONFIG_PROSPECTOR_DEFAULT_PALETTE
+    (CONFIG_PROSPECTOR_DEFAULT_PALETTE > PROSPECTOR_PALETTE_MAX)
+        ? PROSPECTOR_PALETTE_MAX
+        : CONFIG_PROSPECTOR_DEFAULT_PALETTE;
+#else
+    0;
+#endif
 
 static bool settings_loaded = false;
 
@@ -139,6 +151,20 @@ static int display_settings_handle_set(const char *name, size_t len,
         return rc;
     }
 
+    if (settings_name_steq(name, "palette", &next) && !next) {
+        if (len != sizeof(color_palette)) {
+            return -EINVAL;
+        }
+        uint8_t loaded = 0;
+        rc = read_cb(cb_arg, &loaded, sizeof(loaded));
+        if (rc >= 0) {
+            color_palette = (loaded > PROSPECTOR_PALETTE_MAX) ? PROSPECTOR_PALETTE_MAX : loaded;
+            LOG_INF("Loaded palette: %d", color_palette);
+            return 0;
+        }
+        return rc;
+    }
+
     return -ENOENT;
 }
 
@@ -155,6 +181,7 @@ static void do_save(void) {
     settings_save_one("prosp/channel", &scanner_channel, sizeof(scanner_channel));
     settings_save_one("prosp/layout", &layout_style, sizeof(layout_style));
     settings_save_one("prosp/batviz", &battery_visible, sizeof(battery_visible));
+    settings_save_one("prosp/palette", &color_palette, sizeof(color_palette));
     dirty = false;
     LOG_INF("Display settings saved to NVS");
 }
@@ -187,10 +214,10 @@ void display_settings_init(void) {
 #endif
 
     settings_loaded = true;
-    LOG_INF("Display settings initialized: bright=%d/%d%%, layers=%d/%s, ch=%d, layout=%d, batviz=%d",
+    LOG_INF("Display settings initialized: bright=%d/%d%%, layers=%d/%s, ch=%d, layout=%d, batviz=%d, palette=%d",
             brightness.auto_enabled, brightness.manual_level,
             layers.max_layers, layers.slide_mode ? "slide" : "list",
-            scanner_channel, layout_style, battery_visible);
+            scanner_channel, layout_style, battery_visible, color_palette);
 }
 
 void display_settings_save_if_dirty(void) {
@@ -293,5 +320,22 @@ void display_settings_set_battery_visible(bool visible) {
         return;
     }
     battery_visible = visible;
+    mark_dirty();
+}
+
+/* ========== Color Palette Getters/Setters ========== */
+
+uint8_t display_settings_get_palette(void) {
+    return (color_palette > PROSPECTOR_PALETTE_MAX) ? PROSPECTOR_PALETTE_MAX : color_palette;
+}
+
+void display_settings_set_palette(uint8_t palette) {
+    if (palette > PROSPECTOR_PALETTE_MAX) {
+        palette = PROSPECTOR_PALETTE_MAX;
+    }
+    if (color_palette == palette) {
+        return;
+    }
+    color_palette = palette;
     mark_dirty();
 }

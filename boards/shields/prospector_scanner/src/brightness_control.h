@@ -13,6 +13,22 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <zephyr/sys/util.h>
+
+/**
+ * Convert logical display brightness (0-100%) to PWM LED brightness value,
+ * accounting for active-low backlight inversion (CONFIG_PROSPECTOR_BACKLIGHT_INVERTED).
+ */
+static inline uint8_t prospector_brightness_to_pwm(uint8_t brightness) {
+    if (brightness > 100) {
+        brightness = 100;
+    }
+#if IS_ENABLED(CONFIG_PROSPECTOR_BACKLIGHT_INVERTED)
+    return (uint8_t)(100 - brightness);
+#else
+    return brightness;
+#endif
+}
 
 // Enable/disable auto brightness periodic timer
 // This only affects whether the sensor work queue sends read requests

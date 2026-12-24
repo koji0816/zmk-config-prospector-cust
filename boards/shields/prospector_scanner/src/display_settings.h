@@ -13,6 +13,8 @@
  *   - Layer display (max layers, slide mode)
  *   - Scanner channel filter
  *   - Display layout style
+ *   - Scanner battery visibility
+ *   - Color palette index
  */
 
 #ifndef DISPLAY_SETTINGS_H
@@ -20,6 +22,28 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <zephyr/sys/util.h>
+
+/* ========== Display & Touch Rotation ========== */
+
+#ifdef CONFIG_PROSPECTOR_DISPLAY_ROTATION
+#define PROSPECTOR_BASE_ROTATION CONFIG_PROSPECTOR_DISPLAY_ROTATION
+#else
+#define PROSPECTOR_BASE_ROTATION 90
+#endif
+
+#if IS_ENABLED(CONFIG_PROSPECTOR_ROTATE_DISPLAY_180)
+#define PROSPECTOR_EFFECTIVE_ROTATION ((PROSPECTOR_BASE_ROTATION + 180) % 360)
+#else
+#define PROSPECTOR_EFFECTIVE_ROTATION (PROSPECTOR_BASE_ROTATION % 360)
+#endif
+
+/**
+ * Apply configured ST7789V display orientation and LVGL resolution/flush
+ * callback for PROSPECTOR_EFFECTIVE_ROTATION (0, 90, 180, or 270 degrees).
+ * Call early in zmk_display_status_screen() before creating widgets.
+ */
+void prospector_display_apply_rotation(void);
 
 /**
  * Initialize the display settings subsystem.
@@ -64,5 +88,10 @@ void display_settings_set_layout(uint8_t layout);
 
 bool display_settings_get_battery_visible(void);
 void display_settings_set_battery_visible(bool visible);
+
+/* ========== Color Palette ========== */
+
+uint8_t display_settings_get_palette(void);
+void display_settings_set_palette(uint8_t palette);
 
 #endif /* DISPLAY_SETTINGS_H */
