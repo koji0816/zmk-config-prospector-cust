@@ -7,11 +7,12 @@ build/
 zmk-env/
 .venv/
 
-# West workspace
-.west/
-modules/
-zephyr/
-zmk/
+# West workspace (root-level only; keep local Zephyr module files tracked)
+/.west/
+/modules/
+/zephyr/*
+!/zephyr/module.yml
+/zmk/
 
 # IDE files
 .vscode/

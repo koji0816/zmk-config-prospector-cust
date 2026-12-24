@@ -1,17 +1,15 @@
+# Prospector ZMK module (based on t-ogura/prospector-zmk-module@v2.2.3) is
+# vendored at the repository root via zephyr/module.yml and loaded automatically
+# through ZMK_EXTRA_MODULES. Keep only ZMK in west.yml to avoid duplicate module
+# Kconfig/C symbol collisions.
 manifest:
   remotes:
     - name: zmkfirmware
       url-base: https://github.com/zmkfirmware
-    - name: prospector
-      url-base: https://github.com/t-ogura
   projects:
     - name: zmk
       remote: zmkfirmware
       revision: main
       import: app/west.yml
-    - name: prospector-zmk-module
-      remote: prospector
-      revision: v2.2.3
-      path: modules/prospector-zmk-module
   self:
     path: config
