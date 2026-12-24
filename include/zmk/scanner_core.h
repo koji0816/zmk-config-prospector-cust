@@ -46,6 +46,7 @@ struct pending_display_data {
     bool ble_bonded;
     int profile;
     uint8_t modifiers;
+    bool caps_word;
     int bat[4];
     int8_t rssi;
     float rate_hz;

@@ -38,6 +38,8 @@ LOG_MODULE_REGISTER(scanner_handler, LOG_LEVEL_INF);
 
 /* External scanner start function (from status_scanner.c) */
 extern int zmk_status_scanner_start(void);
+/* Optional runtime channel hook provided by shield UI */
+extern uint8_t scanner_get_runtime_channel(void) __attribute__((weak));
 
 /* ========== Keyboard Data Storage ========== */
 /* Protected by data_mutex: work handler writes, LVGL timer reads */
@@ -50,6 +52,32 @@ static struct zmk_keyboard_status keyboards[MAX_KEYBOARDS];
 static int selected_keyboard = 0;
 static struct k_mutex data_mutex;
 static bool mutex_initialized = false;
+
+#if IS_ENABLED(CONFIG_PROSPECTOR_AUTO_SWITCH_ACTIVE_KEYBOARD)
+#ifdef CONFIG_PROSPECTOR_AUTO_SWITCH_HOLDOFF_MS
+#define AUTO_SWITCH_HOLDOFF_MS ((int64_t)CONFIG_PROSPECTOR_AUTO_SWITCH_HOLDOFF_MS)
+#else
+#define AUTO_SWITCH_HOLDOFF_MS ((int64_t)3000)
+#endif
+static int64_t last_activity_ms[MAX_KEYBOARDS];
+static int64_t last_manual_select_ms;
+#endif
+
+static bool is_channel_allowed(uint8_t keyboard_channel) {
+    uint8_t scanner_channel = 0;
+    if (scanner_get_runtime_channel) {
+        scanner_channel = scanner_get_runtime_channel();
+    }
+#ifdef CONFIG_PROSPECTOR_SCANNER_CHANNEL
+    else {
+        scanner_channel = CONFIG_PROSPECTOR_SCANNER_CHANNEL;
+    }
+#endif
+    return (scanner_channel == 0 ||
+            scanner_channel >= 10 ||
+            keyboard_channel == 0 ||
+            scanner_channel == keyboard_channel);
+}
 
 /* ========== SPSC Ring Buffer (BT RX → LVGL timer) ========== */
 
@@ -291,6 +319,7 @@ static void fill_pending_from_selected(void) {
     pending_data.ble_bonded = (d->status_flags & ZMK_STATUS_FLAG_BLE_BONDED) != 0;
     pending_data.profile = PROSPECTOR_DECODE_PROFILE(d->profile_slot);
     pending_data.modifiers = d->modifier_flags;
+    pending_data.caps_word = (d->status_flags & ZMK_STATUS_FLAG_CAPS_WORD) != 0;
     pending_data.bat[0] = d->battery_level;
     pending_data.bat[1] = d->peripheral_battery[0];
     pending_data.bat[2] = d->peripheral_battery[1];
@@ -322,6 +351,9 @@ int scanner_set_selected_keyboard(int index) {
         return -EBUSY;
     }
     selected_keyboard = index;
+#if IS_ENABLED(CONFIG_PROSPECTOR_AUTO_SWITCH_ACTIVE_KEYBOARD)
+    last_manual_select_ms = k_uptime_get();
+#endif
     fill_pending_from_selected();
     k_mutex_unlock(&data_mutex);
     return 0;
@@ -374,6 +406,12 @@ void scanner_process_incoming(void) {
      * Bounded to INCOMING_BUF_SIZE to prevent infinite loop if indices are corrupted */
     int drain_limit = INCOMING_BUF_SIZE;
     while (drain_limit-- > 0 && incoming_pop(&entry)) {
+        /* Respect the active channel filter (also protects against packets
+         * queued in the ring buffer right before a runtime channel change). */
+        if (!is_channel_allowed(entry.data.channel)) {
+            continue;
+        }
+
         /* Find existing keyboard or empty slot */
         int index = -1;
         uint32_t keyboard_id = (entry.data.keyboard_id[0] << 24) |
@@ -429,21 +467,52 @@ void scanner_process_incoming(void) {
             continue;
         }
 
+        bool was_active = keyboards[index].active;
+
+#if IS_ENABLED(CONFIG_PROSPECTOR_AUTO_SWITCH_ACTIVE_KEYBOARD)
+        int64_t now_ms = k_uptime_get();
+        bool typing_activity = false;
+
+        /* Detect genuine typing activity BEFORE overwriting keyboards[index] */
+        if (was_active) {
+            if ((entry.data.wpm_value > keyboards[index].data.wpm_value) ||
+                (entry.data.active_layer != keyboards[index].data.active_layer) ||
+                (entry.data.modifier_flags != keyboards[index].data.modifier_flags &&
+                 entry.data.modifier_flags != 0) ||
+                ((entry.data.status_flags & ZMK_STATUS_FLAG_CAPS_WORD) !=
+                 (keyboards[index].data.status_flags & ZMK_STATUS_FLAG_CAPS_WORD))) {
+                typing_activity = true;
+            }
+        } else {
+            /* Brand-new keyboard in a previously inactive slot: clear any stale
+             * timestamp and only treat as active typing if WPM or modifiers are
+             * non-zero so passive idle boot broadcasts don't steal focus. */
+            last_activity_ms[index] = 0;
+            if (entry.data.wpm_value > 0 || entry.data.modifier_flags != 0) {
+                typing_activity = true;
+            }
+        }
+
+        if (typing_activity) {
+            last_activity_ms[index] = now_ms;
+        }
+#endif
+
         /* High-priority change detection BEFORE updating keyboards[]
          * Only checks selected keyboard - no LVGL calls here, just flag setting */
-        if (index == selected_keyboard && keyboards[index].active) {
+        if (index == selected_keyboard && was_active) {
             uint8_t old_profile = PROSPECTOR_DECODE_PROFILE(keyboards[index].data.profile_slot);
             uint8_t new_profile = PROSPECTOR_DECODE_PROFILE(entry.data.profile_slot);
             if (keyboards[index].data.active_layer != entry.data.active_layer ||
                 keyboards[index].data.modifier_flags != entry.data.modifier_flags ||
                 old_profile != new_profile ||
                 (keyboards[index].data.status_flags & (ZMK_STATUS_FLAG_USB_HID_READY |
-                    ZMK_STATUS_FLAG_BLE_CONNECTED)) !=
+                    ZMK_STATUS_FLAG_BLE_CONNECTED | ZMK_STATUS_FLAG_CAPS_WORD)) !=
                 (entry.data.status_flags & (ZMK_STATUS_FLAG_USB_HID_READY |
-                    ZMK_STATUS_FLAG_BLE_CONNECTED))) {
+                    ZMK_STATUS_FLAG_BLE_CONNECTED | ZMK_STATUS_FLAG_CAPS_WORD))) {
                 high_priority_change = true;
             }
-        } else if (index == selected_keyboard && !keyboards[index].active) {
+        } else if (index == selected_keyboard && !was_active) {
             /* New keyboard appearing in selected slot = high priority */
             high_priority_change = true;
         } else if (selected_keyboard < 0 || selected_keyboard >= MAX_KEYBOARDS ||
@@ -459,6 +528,26 @@ void scanner_process_incoming(void) {
             selected_keyboard = index;
             high_priority_change = true;
         }
+#if IS_ENABLED(CONFIG_PROSPECTOR_AUTO_SWITCH_ACTIVE_KEYBOARD)
+        else if (typing_activity) {
+            /* Another active, channel-allowed keyboard started typing.
+             * Respect holdoff after manual selection or activity on the
+             * currently selected keyboard to avoid focus ping-pong. */
+            bool manual_holdoff_ok = (last_manual_select_ms <= 0) ||
+                ((now_ms - last_manual_select_ms) >= AUTO_SWITCH_HOLDOFF_MS);
+            bool selected_holdoff_ok = (last_activity_ms[selected_keyboard] <= 0) ||
+                ((now_ms - last_activity_ms[selected_keyboard]) >= AUTO_SWITCH_HOLDOFF_MS);
+
+            if (manual_holdoff_ok && selected_holdoff_ok) {
+                LOG_INF("Auto-switching active keyboard: slot %d -> slot %d (%s)",
+                        selected_keyboard, index,
+                        entry.name[0] ? entry.name :
+                        (keyboards[index].ble_name[0] ? keyboards[index].ble_name : "unknown"));
+                selected_keyboard = index;
+                high_priority_change = true;
+            }
+        }
+#endif
 
         /* Store the data */
         keyboards[index].active = true;
@@ -564,6 +653,9 @@ void scanner_process_incoming(void) {
                     LOG_INF("Keyboard in slot %d timed out", i);
                     keyboards[i].active = false;
                     keyboards[i].ble_name[0] = '\0';
+#if IS_ENABLED(CONFIG_PROSPECTOR_AUTO_SWITCH_ACTIVE_KEYBOARD)
+                    last_activity_ms[i] = 0;
+#endif
                     any_timed_out = true;
                 }
             }
@@ -584,15 +676,27 @@ void scanner_process_incoming(void) {
                     rate_history_filled = false;
                     rate_history_idx = 0;
                 } else {
-                    /* Selected keyboard timed out - switch to another */
-                    if (!keyboards[selected_keyboard].active) {
+                    /* Selected keyboard timed out - switch to another active allowed slot */
+                    if (selected_keyboard < 0 || selected_keyboard >= MAX_KEYBOARDS ||
+                        !keyboards[selected_keyboard].active) {
+                        int fallback = -1;
                         for (int i = 0; i < MAX_KEYBOARDS; i++) {
-                            if (keyboards[i].active) {
-                                selected_keyboard = i;
-                                LOG_INF("Switched to keyboard slot %d", i);
-                                fill_pending_from_selected();
+                            if (keyboards[i].active &&
+                                is_channel_allowed(keyboards[i].data.channel)) {
+                                fallback = i;
                                 break;
                             }
+                        }
+                        if (fallback >= 0) {
+                            selected_keyboard = fallback;
+                            LOG_INF("Switched to keyboard slot %d", fallback);
+                            fill_pending_from_selected();
+                        } else {
+                            LOG_INF("No channel-matched active keyboards - returning to Scanning... state");
+                            pending_data.no_keyboards = true;
+                            pending_data.update_pending = true;
+                            set_signal_data(-100, -100);
+                            pending_data.signal_update_pending = true;
                         }
                     }
                 }
