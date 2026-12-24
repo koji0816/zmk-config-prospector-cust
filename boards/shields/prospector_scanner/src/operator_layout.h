@@ -71,12 +71,13 @@ void operator_layout_update(uint8_t active_layer, const char *layer_name,
                            uint8_t battery_level, bool battery_connected,
                            const uint8_t peripheral_battery[OPERATOR_MAX_PERIPHERALS],
                            const bool peripheral_connected[OPERATOR_MAX_PERIPHERALS],
-                           uint8_t wpm, uint8_t modifier_flags,
+                           uint8_t wpm, uint8_t modifier_flags, bool caps_word,
                            bool usb_connected, uint8_t ble_profile,
                            bool ble_connected, bool ble_bonded);
 void operator_layout_destroy(void);
 
 /* Color palette cycling (Teal -> Warm -> Purple -> Mono -> Teal) */
 void operator_layout_cycle_palette(void);
+void operator_layout_set_palette(uint8_t palette);
 uint8_t operator_layout_get_palette(void);
 const char *operator_layout_get_palette_name(void);

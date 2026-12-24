@@ -12,12 +12,15 @@
  */
 
 #include "field_layout.h"
+#include "prospector_layouts.h"
 #include "fonts_carrefinho.h"
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+
+LV_FONT_DECLARE(lv_font_montserrat_12);
 
 LOG_MODULE_REGISTER(field_layout, CONFIG_ZMK_LOG_LEVEL);
 
@@ -223,7 +226,9 @@ static lv_obj_t *line_canvas_obj = NULL;  /* Custom draw object for lines */
 static lv_obj_t *layer_label = NULL;
 static lv_obj_t *battery_label = NULL;
 static lv_obj_t *output_label = NULL;
+static lv_obj_t *caps_word_badge = NULL;
 static lv_obj_t *mod_labels[4] = {NULL};
+static prospector_mod_t mod_order[4];
 static lv_timer_t *anim_timer = NULL;
 static bool layout_created = false;
 
@@ -238,6 +243,7 @@ static struct {
     char layer_name[8];
     uint8_t wpm;
     uint8_t modifier_flags;
+    bool caps_word;
     uint8_t battery_level;
     uint8_t peripheral_battery;
     bool usb_connected;
@@ -496,29 +502,68 @@ static void create_labels(lv_obj_t *parent) {
     lv_obj_set_style_text_letter_space(battery_label, -1, LV_PART_MAIN);
     lv_obj_align(battery_label, LV_ALIGN_BOTTOM_LEFT, 9, -20);
     lv_label_set_text(battery_label, "-/-");
+
+    /* Pre-created static Caps Word badge (below output label, hidden by default) */
+    caps_word_badge = lv_obj_create(parent);
+    lv_obj_set_size(caps_word_badge, 84, 20);
+    lv_obj_set_pos(caps_word_badge, 9, 88);
+    lv_obj_set_style_bg_color(caps_word_badge, lv_color_hex(0xFFBF00), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(caps_word_badge, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(caps_word_badge, 4, LV_PART_MAIN);
+    lv_obj_set_style_border_width(caps_word_badge, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(caps_word_badge, 0, LV_PART_MAIN);
+    lv_obj_clear_flag(caps_word_badge, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *cw_lbl = lv_label_create(caps_word_badge);
+    lv_label_set_text_static(cw_lbl, "CAPS WORD");
+    lv_obj_set_style_text_font(cw_lbl, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_set_style_text_color(cw_lbl, lv_color_hex(0x000000), LV_PART_MAIN);
+    lv_obj_center(cw_lbl);
+    lv_obj_add_flag(caps_word_badge, LV_OBJ_FLAG_HIDDEN);
+}
+
+static const char *get_field_mod_symbol(prospector_mod_t mod) {
+#if IS_ENABLED(CONFIG_PROSPECTOR_MODIFIER_OS_MAC)
+    switch (mod) {
+    case PROSPECTOR_MOD_GUI:   return SYMBOL_COMMAND;
+    case PROSPECTOR_MOD_ALT:   return SYMBOL_OPTION;
+    case PROSPECTOR_MOD_CTRL:  return SYMBOL_CONTROL;
+    case PROSPECTOR_MOD_SHIFT: return SYMBOL_SHIFT;
+    default:                   return "";
+    }
+#else
+    switch (mod) {
+    case PROSPECTOR_MOD_GUI:   return "GUI";
+    case PROSPECTOR_MOD_ALT:   return "ALT";
+    case PROSPECTOR_MOD_CTRL:  return "CTL";
+    case PROSPECTOR_MOD_SHIFT: return "SFT";
+    default:                   return "";
+    }
+#endif
 }
 
 static void create_modifiers(lv_obj_t *parent) {
     const field_color_palette_t *p = &color_palettes[current_palette];
 
-    /* Mac-style modifier symbols on right side (column 7, rows 2-5) */
-    /* Order matches Radii: CMD, OPT, CTRL, SHIFT */
-    static const char *mod_symbols[] = {
-        SYMBOL_COMMAND,   /* ⌘ GUI */
-        SYMBOL_OPTION,    /* ⌥ ALT */
-        SYMBOL_CONTROL,   /* ⌃ CTRL */
-        SYMBOL_SHIFT      /* ⇧ SHIFT */
-    };
+    prospector_get_modifier_order(mod_order);
 
     for (int i = 0; i < 4; i++) {
         int r = i + 2;
+        mod_labels[i] = lv_label_create(parent);
+#if IS_ENABLED(CONFIG_PROSPECTOR_MODIFIER_OS_MAC)
         int x = grid_cx[GRID_COLS - 1] - 13;
         int y = grid_cy[r] - 4;
-        mod_labels[i] = lv_label_create(parent);
         lv_obj_set_style_text_font(mod_labels[i], &Symbols_Semibold_32, LV_PART_MAIN);
+#else
+        int x = grid_cx[GRID_COLS - 1] - 18;
+        int y = grid_cy[r] + 2;
+        lv_obj_set_width(mod_labels[i], 36);
+        lv_obj_set_style_text_align(mod_labels[i], LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+        lv_obj_set_style_text_font(mod_labels[i], &DINishCondensed_SemiBold_20, LV_PART_MAIN);
+#endif
         lv_obj_set_style_text_color(mod_labels[i], lv_color_hex(p->mod_inactive), LV_PART_MAIN);
         lv_obj_set_pos(mod_labels[i], x, y);
-        lv_label_set_text(mod_labels[i], mod_symbols[i]);
+        lv_label_set_text(mod_labels[i], get_field_mod_symbol(mod_order[i]));
     }
 }
 
@@ -545,19 +590,21 @@ static void update_layer(const char *layer_name) {
 static void update_modifiers(uint8_t flags) {
     const field_color_palette_t *p = &color_palettes[current_palette];
 
-    /* Order: CMD, OPT, CTRL, SHIFT (matches symbol order) */
-    bool mods[4] = {
-        (flags & 0x88) != 0,  /* GUI/CMD */
-        (flags & 0x44) != 0,  /* ALT/OPT */
-        (flags & 0x11) != 0,  /* CTRL */
-        (flags & 0x22) != 0,  /* SHIFT */
-    };
-
     for (int i = 0; i < 4; i++) {
         if (mod_labels[i]) {
+            bool active = prospector_mod_is_active(flags, mod_order[i]);
             lv_obj_set_style_text_color(mod_labels[i],
-                lv_color_hex(mods[i] ? p->mod_active : p->mod_inactive), LV_PART_MAIN);
+                lv_color_hex(active ? p->mod_active : p->mod_inactive), LV_PART_MAIN);
         }
+    }
+}
+
+static void update_caps_word(bool active) {
+    if (!caps_word_badge) return;
+    if (active) {
+        lv_obj_clear_flag(caps_word_badge, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(caps_word_badge, LV_OBJ_FLAG_HIDDEN);
     }
 }
 
@@ -610,15 +657,25 @@ static void apply_palette(void) {
         lv_obj_set_style_text_color(battery_label, lv_color_hex(p->battery_text), LV_PART_MAIN);
     }
     if (output_label) {
-        lv_obj_set_style_text_color(output_label, lv_color_hex(p->output_inactive), LV_PART_MAIN);
+        if (cached.initialized) {
+            update_output(cached.usb_connected, cached.ble_profile, cached.ble_connected);
+        } else {
+            lv_obj_set_style_text_color(output_label, lv_color_hex(p->output_inactive), LV_PART_MAIN);
+        }
     }
-    for (int i = 0; i < 4; i++) {
-        if (mod_labels[i]) {
-            lv_obj_set_style_text_color(mod_labels[i], lv_color_hex(p->mod_inactive), LV_PART_MAIN);
+    if (cached.initialized) {
+        update_modifiers(cached.modifier_flags);
+    } else {
+        for (int i = 0; i < 4; i++) {
+            if (mod_labels[i]) {
+                lv_obj_set_style_text_color(mod_labels[i], lv_color_hex(p->mod_inactive), LV_PART_MAIN);
+            }
         }
     }
 
-    /* Line colors update on next draw callback */
+    if (line_canvas_obj) {
+        lv_obj_invalidate(line_canvas_obj);
+    }
     LOG_INF("FIELD: Applied palette %s", p->name);
 }
 
@@ -693,9 +750,10 @@ lv_obj_t *field_layout_create(lv_obj_t *parent) {
 void field_layout_update(uint8_t active_layer, const char *layer_name,
                          uint8_t battery_level, bool battery_connected,
                          uint8_t peripheral_battery, bool peripheral_connected,
-                         uint8_t wpm, uint8_t modifier_flags,
+                         uint8_t wpm, uint8_t modifier_flags, bool caps_word,
                          bool usb_connected, uint8_t ble_profile,
                          bool ble_connected, bool ble_bonded) {
+    ARG_UNUSED(ble_bonded);
     if (!layout_created) return;
 
     /* Update WPM for animation */
@@ -719,6 +777,12 @@ void field_layout_update(uint8_t active_layer, const char *layer_name,
     if (!cached.initialized || modifier_flags != cached.modifier_flags) {
         update_modifiers(modifier_flags);
         cached.modifier_flags = modifier_flags;
+    }
+
+    /* Caps Word */
+    if (!cached.initialized || caps_word != cached.caps_word) {
+        update_caps_word(caps_word);
+        cached.caps_word = caps_word;
     }
 
     /* Battery */
@@ -753,6 +817,7 @@ void field_layout_destroy(void) {
     layer_label = NULL;
     battery_label = NULL;
     output_label = NULL;
+    caps_word_badge = NULL;
     line_canvas_obj = NULL;
     for (int i = 0; i < 4; i++) mod_labels[i] = NULL;
 
@@ -770,6 +835,16 @@ void field_layout_cycle_palette(void) {
     if (!layout_created) return;
     current_palette = (current_palette + 1) % PALETTE_COUNT;
     apply_palette();
+}
+
+void field_layout_set_palette(uint8_t palette) {
+    if (palette >= PALETTE_COUNT) {
+        palette = PALETTE_COUNT - 1;
+    }
+    current_palette = palette;
+    if (layout_created) {
+        apply_palette();
+    }
 }
 
 uint8_t field_layout_get_palette(void) {

@@ -20,10 +20,12 @@ lv_obj_t *radii_layout_create(lv_obj_t *parent);
 void radii_layout_update(uint8_t active_layer, const char *layer_name,
                         uint8_t battery_level, bool battery_connected,
                         uint8_t peripheral_battery, bool peripheral_connected,
-                        uint8_t modifier_flags, bool usb_connected, uint8_t ble_profile);
+                        uint8_t modifier_flags, bool caps_word,
+                        bool usb_connected, uint8_t ble_profile);
 void radii_layout_destroy(void);
 
 /* Color palette cycling (Blue -> Green -> Red -> Purple -> Blue) */
 void radii_layout_cycle_palette(void);
+void radii_layout_set_palette(uint8_t palette);
 uint8_t radii_layout_get_palette(void);
 const char *radii_layout_get_palette_name(void);

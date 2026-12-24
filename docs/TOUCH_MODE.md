@@ -1,7 +1,7 @@
 # Prospector Scanner Touch Mode Guide
 
-**Version**: v2.2.0
-**Last Updated**: April 2026
+**Version**: v2.2.3-cust
+**Last Updated**: December 2026
 
 ## 📋 Table of Contents
 
@@ -43,11 +43,11 @@ Total: 10 signal pins + VCC/GND
 
 ### What Touch Mode Enables
 
-- ✅ **Swipe Gestures**: Navigate between screens with 4-direction swipes
+- ✅ **Swipe Gestures & Double-Tap**: Navigate screens with 4-direction swipes and double-tap to cycle & persist color palettes
 - ✅ **Display Settings**: Adjust brightness, max layers, slide mode
-- ✅ **Keyboard List**: View detected keyboards with channel filter
+- ✅ **Keyboard List**: View detected keyboards with channel filter and auto-switch holdoff after manual selection
 - ✅ **Quick Actions**: Bootloader/Reset + firmware version display
-- ✅ **Prospector Display**: Cycle through Field, Operator, Radii layouts
+- ✅ **Prospector Display**: Cycle through Field, Operator, Radii layouts (with Caps Word badge & persisted palettes)
 
 ---
 
@@ -131,9 +131,11 @@ CONFIG_PROSPECTOR_MAX_LAYERS=10
 
 ```bash
 # From zmk-config-prospector directory
-west build -b xiao_ble/nrf52840 -s zmk/app -- \
+west build -b xiao_ble/nrf52840/zmk -s zmk/app -- \
   -DSHIELD=prospector_scanner \
-  -DZMK_CONFIG="$(pwd)/config"
+  -DZMK_CONFIG="$(pwd)/config" \
+  -DZMK_EXTRA_MODULES="$(pwd)" \
+  -DEXTRA_CONF_FILE="$(pwd)/config/prospector_scanner_touch.conf"
 
 # Output: build/zephyr/zmk.uf2
 ```
@@ -231,7 +233,8 @@ Accessed via **UP swipe** from main screen. Shows all detected keyboards.
 
 #### Features
 
-- **Keyboard Cards**: Each detected keyboard shown as a card with name, battery, layer info
+- **Keyboard Cards**: Each detected keyboard shown as a card with name, RSSI signal bar, and channel badge
+- **Active Keyboard Auto-Switch** (v2.2.3-cust): When `CONFIG_PROSPECTOR_AUTO_SWITCH_ACTIVE_KEYBOARD=y`, typing on another tracked keyboard automatically switches focus after `CONFIG_PROSPECTOR_AUTO_SWITCH_HOLDOFF_MS` (default 3000ms) of inactivity. Manually tapping a keyboard here resets the holdoff timer so your selection is respected.
 - **Channel Filter**: Filter which keyboards to display
 
 #### Channel Filter Operations
@@ -261,10 +264,10 @@ Accessed via **UP swipe** from main screen. Shows all detected keyboards.
 
 Accessed via **RIGHT swipe** from main screen.
 
-- **Scanner version**: Shows scanner firmware version (e.g., `Scanner v2.2.0`)
-- **Keyboard version**: Shows connected keyboard's firmware version (e.g., `KB: Cornix TB v2.2.0`)
+- **Scanner version**: Shows scanner firmware version (e.g., `Scanner v2.2.3-cust`)
+- **Keyboard version**: Shows connected keyboard's firmware version (e.g., `KB: Cornix TB v2.2.3`)
 - **Enter Bootloader**: Enter bootloader mode for firmware flashing
-- **System Reset**: Reset device (clears NVS settings)
+- **System Reset**: Reset device (reboots scanner)
 
 #### Gestures from Quick Actions
 
@@ -276,7 +279,7 @@ Accessed via **RIGHT swipe** from main screen.
 
 Accessed via **LEFT swipe** from main screen.
 
-Alternative display layouts showing keyboard status in different visual styles:
+Alternative display layouts showing keyboard status (including Caps Word badge and configurable modifier order/style) in different visual styles:
 - **Field**: Animated line segments driven by WPM
 - **Operator**: Minimalist with dot indicators and arc/bar battery display
 - **Radii**: Circular wheel indicator
@@ -285,6 +288,7 @@ Alternative display layouts showing keyboard status in different visual styles:
 
 - **RIGHT Swipe**: Return to main screen
 - **UP/DOWN Swipe**: Cycle through layouts (Field → Operator → Radii → Field)
+- **DOUBLE-TAP**: Cycle color palette (0-3) and save immediately to NVS flash (initial boot default set by `CONFIG_PROSPECTOR_DEFAULT_PALETTE`)
 
 ---
 
@@ -296,7 +300,7 @@ Alternative display layouts showing keyboard status in different visual styles:
 - **Timeout**: Must complete within 500ms
 - **Directions**: 4-way (Up/Down/Left/Right)
 
-### Gesture Map (v2.2)
+### Gesture Map (v2.2.3-cust)
 
 | Gesture | Main Screen | Display Settings | Keyboard List | Quick Actions | Prospector Display |
 |---------|-------------|------------------|---------------|---------------|-------------------|
@@ -304,6 +308,9 @@ Alternative display layouts showing keyboard status in different visual styles:
 | **UP** | Keyboard List | Main Screen | - | - | Previous Layout |
 | **LEFT** | Prospector Display | - | Channel -1 | Main Screen | - |
 | **RIGHT** | Quick Actions | - | Channel +1 | - | Main Screen |
+| **DOUBLE-TAP** | - | - | - | - | Cycle & Save Palette |
+
+> **Display & Touch Rotation**: Configuring `CONFIG_PROSPECTOR_DISPLAY_ROTATION_{0,90,180,270}` (or legacy `CONFIG_PROSPECTOR_ROTATE_DISPLAY_180=y`) rotates both ST7789V display rendering and CST816S touch coordinates/swipes together. Note that `0°` and `180°` portrait modes (`240×280`) horizontally clip the 280px-wide landscape-native layouts.
 
 ### Gesture Feedback
 
@@ -335,9 +342,8 @@ Alternative display layouts showing keyboard status in different visual styles:
 
 3. **Verify Configuration**:
    ```conf
-   # Must be enabled
+   # Automatically selects INPUT and INPUT_CST816S via Kconfig
    CONFIG_PROSPECTOR_TOUCH_ENABLED=y
-   CONFIG_INPUT_CST816S=y
    ```
 
 4. **Check Firmware Build**:
@@ -494,7 +500,8 @@ To reset settings to defaults, use System Reset in the Quick Actions screen.
 
 ### Documentation
 - [Main README](../README.md) - Project overview
-- [v2.2.0 Release Notes](RELEASES/v2.2.0/release_notes.md) - Latest changelog
+- [v2.2.3 Release Notes](RELEASES/v2.2.3/release_notes.md) - Upstream v2.2.3 stability release notes
+- [v2.2.0 Release Notes](RELEASES/v2.2.0/release_notes.md) - v2.2.0 changelog
 - [v2.1.0 Release Notes](RELEASES/v2.1.0/release_notes.md) - Previous changelog
 
 ### Hardware Guides
@@ -523,6 +530,8 @@ We are deeply grateful for kot149's detailed documentation and exploration of to
 ---
 
 **Version History**:
+- **v2.2.3-cust** (2026-12): Local vendored module, double-tap NVS palette persistence, Caps Word badges, active keyboard auto-switch, 0/90/180/270° display & touch rotation, configurable backlight polarity and modifier order
+- **v2.2.3** (2026-09): Stability fixes (LVGL opacity pulse + 48KB pool, thread-safety pass, crash recovery + watchdog, auto-brightness boot restore)
 - **v2.2.0** (2026-04): NVS persistence, Prospector Display layouts, Quick Actions version display, stability fixes
 - **v2.1.0** (2026-01): Zephyr 4.x compatibility, Keyboard List with channel filter, Layer Slide Mode, Pong Wars
 - **v2.0.0** (2025-11-20): Initial touch mode with Display Settings screen

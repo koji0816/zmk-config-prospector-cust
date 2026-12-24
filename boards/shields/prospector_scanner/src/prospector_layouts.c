@@ -9,6 +9,7 @@
  */
 
 #include "prospector_layouts.h"
+#include "display_settings.h"
 #include "operator_layout.h"
 #include "radii_layout.h"
 #include "field_layout.h"
@@ -16,10 +17,78 @@
 
 LOG_MODULE_REGISTER(prospector_layouts, CONFIG_ZMK_LOG_LEVEL);
 
-/* Available layouts: Operator and Radii */
+/* Available layouts: Field, Operator, and Radii */
 static prospector_layout_t current_layout = PROSPECTOR_LAYOUT_OPERATOR;
+static uint8_t current_palette = 0;
 static lv_obj_t *parent_obj = NULL;
 static bool initialized = false;
+
+static inline uint8_t clamp_palette(uint8_t palette) {
+    return (palette > 3) ? 3 : palette;
+}
+
+void prospector_get_modifier_order(prospector_mod_t out[4]) {
+    static const prospector_mod_t default_order[4] = {
+        PROSPECTOR_MOD_GUI,
+        PROSPECTOR_MOD_ALT,
+        PROSPECTOR_MOD_CTRL,
+        PROSPECTOR_MOD_SHIFT,
+    };
+
+#ifdef CONFIG_PROSPECTOR_MODIFIER_ORDER
+    const char *cfg = CONFIG_PROSPECTOR_MODIFIER_ORDER;
+    prospector_mod_t parsed[4];
+    uint8_t seen = 0;
+    bool valid = true;
+
+    for (int i = 0; i < 4; i++) {
+        char c = cfg[i];
+        if (c == '\0') {
+            valid = false;
+            break;
+        }
+        prospector_mod_t mod;
+        switch (c) {
+        case 'G':
+        case 'g':
+            mod = PROSPECTOR_MOD_GUI;
+            break;
+        case 'A':
+        case 'a':
+            mod = PROSPECTOR_MOD_ALT;
+            break;
+        case 'C':
+        case 'c':
+            mod = PROSPECTOR_MOD_CTRL;
+            break;
+        case 'S':
+        case 's':
+            mod = PROSPECTOR_MOD_SHIFT;
+            break;
+        default:
+            valid = false;
+            break;
+        }
+        if (!valid || (seen & (1U << mod))) {
+            valid = false;
+            break;
+        }
+        seen |= (1U << mod);
+        parsed[i] = mod;
+    }
+
+    if (valid && seen == 0x0F) {
+        for (int i = 0; i < 4; i++) {
+            out[i] = parsed[i];
+        }
+        return;
+    }
+#endif
+
+    for (int i = 0; i < 4; i++) {
+        out[i] = default_order[i];
+    }
+}
 
 /* Cached data for layout switching */
 static struct prospector_keyboard_data cached_data = {0};
@@ -37,11 +106,18 @@ void prospector_layouts_init(lv_obj_t *parent) {
 
     parent_obj = parent;
 
+    /* Load persisted or Kconfig-default palette and apply to all layouts before creation */
+    current_palette = clamp_palette(display_settings_get_palette());
+    field_layout_set_palette(current_palette);
+    operator_layout_set_palette(current_palette);
+    radii_layout_set_palette(current_palette);
+
     /* Create initial layout (Operator) */
     create_current_layout();
 
     initialized = true;
-    LOG_INF("Prospector layouts initialized (%s)", prospector_layouts_get_name(current_layout));
+    LOG_INF("Prospector layouts initialized (%s, palette=%u)",
+            prospector_layouts_get_name(current_layout), current_palette);
 }
 
 void prospector_layouts_destroy(void) {
@@ -70,9 +146,12 @@ void prospector_layouts_set_style(prospector_layout_t layout) {
         return;
     }
 
-    /* Switch layout */
+    /* Switch layout (preserve active palette across layout switches) */
     destroy_current_layout();
     current_layout = layout;
+    field_layout_set_palette(current_palette);
+    operator_layout_set_palette(current_palette);
+    radii_layout_set_palette(current_palette);
     create_current_layout();
     update_current_layout();
 
@@ -137,19 +216,18 @@ void prospector_layouts_update(const struct prospector_keyboard_data *data) {
 void prospector_layouts_cycle_palette(void) {
     if (!initialized) return;
 
-    switch (current_layout) {
-    case PROSPECTOR_LAYOUT_FIELD:
-        field_layout_cycle_palette();
-        break;
-    case PROSPECTOR_LAYOUT_OPERATOR:
-        operator_layout_cycle_palette();
-        break;
-    case PROSPECTOR_LAYOUT_RADII:
-        radii_layout_cycle_palette();
-        break;
-    default:
-        break;
-    }
+    prospector_layouts_set_palette((uint8_t)((current_palette + 1U) % 4U));
+}
+
+void prospector_layouts_set_palette(uint8_t palette) {
+    current_palette = clamp_palette(palette);
+    field_layout_set_palette(current_palette);
+    operator_layout_set_palette(current_palette);
+    radii_layout_set_palette(current_palette);
+}
+
+uint8_t prospector_layouts_get_palette(void) {
+    return current_palette;
 }
 
 const char *prospector_layouts_get_name(prospector_layout_t layout) {
@@ -225,6 +303,7 @@ static void update_current_layout(void) {
 
     uint8_t wpm = cached_data.wpm_value;
     uint8_t modifier_flags = cached_data.modifier_flags;
+    bool caps_word = cached_data.caps_word;
 
     bool usb_connected = cached_data.usb_connected;
     uint8_t ble_profile = cached_data.profile_slot;
@@ -237,7 +316,7 @@ static void update_current_layout(void) {
             active_layer, layer_name,
             battery_level, battery_connected,
             peripheral_battery[0], peripheral_connected[0],
-            wpm, modifier_flags,
+            wpm, modifier_flags, caps_word,
             usb_connected, ble_profile,
             ble_connected, ble_bonded
         );
@@ -247,7 +326,7 @@ static void update_current_layout(void) {
             active_layer, layer_name,
             battery_level, battery_connected,
             peripheral_battery, peripheral_connected,
-            wpm, modifier_flags,
+            wpm, modifier_flags, caps_word,
             usb_connected, ble_profile,
             ble_connected, ble_bonded
         );
@@ -257,7 +336,7 @@ static void update_current_layout(void) {
             active_layer, layer_name,
             battery_level, battery_connected,
             peripheral_battery[0], peripheral_connected[0],
-            modifier_flags, usb_connected, ble_profile
+            modifier_flags, caps_word, usb_connected, ble_profile
         );
         break;
     default:

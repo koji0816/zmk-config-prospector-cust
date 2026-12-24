@@ -113,6 +113,7 @@ void display_update_layer(int layer);
 void display_update_wpm(int wpm);
 void display_update_connection(bool usb_rdy, bool ble_conn, bool ble_bond, int profile);
 void display_update_modifiers(uint8_t mods);
+void display_update_caps_word(bool active);
 void display_update_keyboard_battery_4(int bat0, int bat1, int bat2, int bat3);
 void display_update_scanner_battery(int level);
 
@@ -147,17 +148,33 @@ static struct {
 /* Font declarations */
 LV_FONT_DECLARE(lv_font_montserrat_12);
 LV_FONT_DECLARE(lv_font_montserrat_16);
+LV_FONT_DECLARE(lv_font_montserrat_20);
 LV_FONT_DECLARE(lv_font_montserrat_28);
 LV_FONT_DECLARE(lv_font_unscii_8);
 LV_FONT_DECLARE(lv_font_unscii_16);
 
-/* NerdFont modifier symbols - From YADS project (MIT License) */
-static const char *mod_symbols[4] = {
-    "\xf3\xb0\x98\xb4",  /* 󰘴 Control (U+F0634) */
-    "\xf3\xb0\x98\xb6",  /* 󰘶 Shift (U+F0636) */
-    "\xf3\xb0\x98\xb5",  /* 󰘵 Alt (U+F0635) */
-    "\xf3\xb0\x98\xb3"   /* 󰘳 GUI/Win/Cmd (U+F0633) */
-};
+/* Modifier icon/text helper for YADS layout (respects CONFIG_PROSPECTOR_MODIFIER_OS) */
+static const char *get_yads_mod_symbol(prospector_mod_t mod) {
+#if IS_ENABLED(CONFIG_PROSPECTOR_MODIFIER_OS_MAC)
+    /* NerdFont glyphs verified present in NerdFonts_Regular_40 */
+    switch (mod) {
+    case PROSPECTOR_MOD_GUI:   return "\xf3\xb0\x98\xb3";  /* 󰘳 Cmd (U+F0633) */
+    case PROSPECTOR_MOD_ALT:   return "\xf3\xb0\x98\xb5";  /* 󰘵 Opt (U+F0635) */
+    case PROSPECTOR_MOD_CTRL:  return "\xf3\xb0\x98\xb4";  /* 󰘴 Ctrl (U+F0634) */
+    case PROSPECTOR_MOD_SHIFT: return "\xf3\xb0\x98\xb6";  /* 󰘶 Shift (U+F0636) */
+    default:                   return "";
+    }
+#else
+    /* Safe ASCII labels rendered with lv_font_montserrat_20 */
+    switch (mod) {
+    case PROSPECTOR_MOD_GUI:   return "GUI";
+    case PROSPECTOR_MOD_ALT:   return "ALT";
+    case PROSPECTOR_MOD_CTRL:  return "CTL";
+    case PROSPECTOR_MOD_SHIFT: return "SFT";
+    default:                   return "";
+    }
+#endif
+}
 
 /* ========== Cached data (updated by scanner, preserved across screen transitions) ========== */
 static int active_layer = 0;
@@ -174,6 +191,7 @@ static bool ble_connected = false;
 static bool ble_bonded = false;
 static char cached_device_name[32] = "Scanning...";
 static uint8_t cached_modifiers = 0;
+static bool cached_caps_word = false;
 
 /* Static text buffers for lv_label_set_text_static()
  * Prevents LVGL internal memory allocation churn that causes
@@ -204,9 +222,8 @@ static void set_pwm_brightness(uint8_t brightness) {
     if (brightness < 1) {
         brightness = 1;
     }
-    /* INVERT: Backlight circuit is inverted (100% PWM = dark, 0% = bright)
-     * So we invert: user's 100% brightness → 0% PWM duty, 1% brightness → 99% PWM */
-    uint8_t pwm_value = 100 - brightness;
+    /* Convert logical brightness using configured PWM polarity (active-low or active-high) */
+    uint8_t pwm_value = prospector_brightness_to_pwm(brightness);
     int ret = led_set_brightness(backlight_dev, 0, pwm_value);
     if (ret < 0) {
         LOG_ERR("Failed to set brightness: %d", ret);
@@ -245,8 +262,9 @@ static int last_active_layer = -1;             /* Track previous layer for anima
 static lv_obj_t *layer_slide_labels[SLIDE_VISIBLE_COUNT] = {NULL};
 static int layer_slide_window_start = 0;  /* First visible layer number in the window */
 
-/* Modifier - placeholder for now (no NerdFont in ZMK test) */
+/* Modifier & Caps Word widgets */
 static lv_obj_t *modifier_label = NULL;
+static lv_obj_t *caps_word_badge = NULL;
 
 /* Keyboard battery - array for up to 4 batteries */
 static lv_obj_t *kb_bat_bar[MAX_KB_BATTERIES] = {NULL};      /* Battery bars (connected) */
@@ -330,7 +348,12 @@ static void update_layer_slide_display(int layer, bool animate);
 static lv_color_t get_slide_layer_color(int layer, int max_layer);
 
 /* UI interaction flag - prevents swipe during slider drag */
-static bool ui_interaction_active = false;
+static volatile bool ui_interaction_active = false;
+
+/* Override weak hook in touch_handler.c so hardware gestures pause during slider drag */
+bool display_settings_is_interacting(void) {
+    return ui_interaction_active;
+}
 
 /* LVGL input device registration flag - register once when first settings screen shown */
 static bool lvgl_indev_registered = false;
@@ -543,6 +566,7 @@ static void pending_update_timer_cb(lv_timer_t *timer) {
             display_update_wpm(0);
             display_update_connection(false, false, false, 0);
             display_update_modifiers(0);
+            display_update_caps_word(false);
             display_update_keyboard_battery_4(0, 0, 0, 0);
 
             /* Clear last keyboard name so next keyboard triggers battery reposition */
@@ -579,6 +603,7 @@ static void pending_update_timer_cb(lv_timer_t *timer) {
             struct prospector_keyboard_data kb_data = {0};
             kb_data.active_layer = data.layer;
             kb_data.modifier_flags = data.modifiers;
+            kb_data.caps_word = data.caps_word;
             kb_data.wpm_value = data.wpm;
             kb_data.battery_level = data.bat[0];
             kb_data.peripheral_battery[0] = data.bat[1];
@@ -603,6 +628,7 @@ static void pending_update_timer_cb(lv_timer_t *timer) {
             display_update_connection(data.usb_ready, data.ble_connected,
                                       data.ble_bonded, data.profile);
             display_update_modifiers(data.modifiers);
+            display_update_caps_word(data.caps_word);
 
             /* Battery update */
             if (data.bat[1] == 0 && data.bat[2] == 0 && data.bat[3] == 0) {
@@ -653,6 +679,45 @@ static void pending_update_timer_cb(lv_timer_t *timer) {
     }
 }
 
+/* ========== Main Screen Creation Helpers ========== */
+
+static void create_yads_caps_word_badge(lv_obj_t *parent) {
+    /* Centered between device name (y=25..41) and Layer title (y=82),
+     * well clear of WPM (x=8..56) and connection status (x=225..270). */
+    caps_word_badge = lv_obj_create(parent);
+    lv_obj_set_size(caps_word_badge, 84, 18);
+    lv_obj_align(caps_word_badge, LV_ALIGN_TOP_MID, 0, 55);
+    lv_obj_set_style_bg_color(caps_word_badge, lv_color_hex(0xFFBF00), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(caps_word_badge, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(caps_word_badge, 4, LV_PART_MAIN);
+    lv_obj_set_style_border_width(caps_word_badge, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(caps_word_badge, 0, LV_PART_MAIN);
+    lv_obj_clear_flag(caps_word_badge, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *cw_lbl = lv_label_create(caps_word_badge);
+    lv_label_set_text_static(cw_lbl, "CAPS WORD");
+    lv_obj_set_style_text_font(cw_lbl, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_set_style_text_color(cw_lbl, lv_color_hex(0x000000), LV_PART_MAIN);
+    lv_obj_center(cw_lbl);
+
+    lv_obj_add_flag(caps_word_badge, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void create_yads_modifier_widget(lv_obj_t *parent) {
+    modifier_label = lv_label_create(parent);
+#if IS_ENABLED(CONFIG_PROSPECTOR_MODIFIER_OS_MAC)
+    lv_obj_set_style_text_font(modifier_label, &NerdFonts_Regular_40, 0);
+    lv_obj_set_style_text_letter_space(modifier_label, 10, 0);
+    lv_obj_align(modifier_label, LV_ALIGN_TOP_MID, 0, 145);
+#else
+    lv_obj_set_style_text_font(modifier_label, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_letter_space(modifier_label, 2, 0);
+    lv_obj_align(modifier_label, LV_ALIGN_TOP_MID, 0, 155);
+#endif
+    lv_obj_set_style_text_color(modifier_label, lv_color_white(), 0);
+    lv_label_set_text(modifier_label, "");
+}
+
 /* ========== Main Screen Creation (NO CONTAINERS) ========== */
 
 lv_obj_t *zmk_display_status_screen(void) {
@@ -663,6 +728,9 @@ lv_obj_t *zmk_display_status_screen(void) {
 
     /* Load persisted display settings from NVS flash */
     load_display_settings();
+
+    /* Apply configured ST7789V display rotation (0/90/180/270) before creating widgets */
+    prospector_display_apply_rotation();
 
     /* Create main screen */
     LOG_INF("[INIT] Creating main_screen...");
@@ -763,15 +831,11 @@ lv_obj_t *zmk_display_status_screen(void) {
     }
     LOG_INF("[INIT] layer widget created");
 
-    /* ===== 6. Modifier Widget (CENTER, y=145) - NerdFont icons ===== */
-    LOG_INF("[INIT] Creating modifier widget with NerdFont...");
-    modifier_label = lv_label_create(screen);
-    lv_obj_set_style_text_font(modifier_label, &NerdFonts_Regular_40, 0);
-    lv_obj_set_style_text_color(modifier_label, lv_color_white(), 0);
-    lv_obj_set_style_text_letter_space(modifier_label, 10, 0);  /* Space between icons */
-    lv_label_set_text(modifier_label, "");  /* Empty initially */
-    lv_obj_align(modifier_label, LV_ALIGN_TOP_MID, 0, 145);
-    LOG_INF("[INIT] modifier widget created");
+    /* ===== 6. Modifier & Caps Word Widgets ===== */
+    LOG_INF("[INIT] Creating modifier and Caps Word widgets...");
+    create_yads_caps_word_badge(screen);
+    create_yads_modifier_widget(screen);
+    LOG_INF("[INIT] modifier and Caps Word widgets created");
 
     /* ===== 7. Keyboard Battery (dynamic layout for 1-4 batteries) ===== */
     LOG_INF("[INIT] Creating keyboard battery widgets...");
@@ -1601,25 +1665,40 @@ void display_update_connection(bool usb_rdy, bool ble_conn, bool ble_bond, int p
 void display_update_modifiers(uint8_t mods) {
     cached_modifiers = mods;  /* Cache for screen transitions */
     if (modifier_label) {
+        prospector_mod_t order[4];
+        prospector_get_modifier_order(order);
+
         int pos = 0;
         stbuf_modifier[0] = '\0';
 
-        /* Build NerdFont icon string - YADS style */
-        if (mods & (ZMK_MOD_FLAG_LCTL | ZMK_MOD_FLAG_RCTL)) {
-            pos += snprintf(stbuf_modifier + pos, sizeof(stbuf_modifier) - pos, "%s", mod_symbols[0]);
-        }
-        if (mods & (ZMK_MOD_FLAG_LSFT | ZMK_MOD_FLAG_RSFT)) {
-            pos += snprintf(stbuf_modifier + pos, sizeof(stbuf_modifier) - pos, "%s", mod_symbols[1]);
-        }
-        if (mods & (ZMK_MOD_FLAG_LALT | ZMK_MOD_FLAG_RALT)) {
-            pos += snprintf(stbuf_modifier + pos, sizeof(stbuf_modifier) - pos, "%s", mod_symbols[2]);
-        }
-        if (mods & (ZMK_MOD_FLAG_LGUI | ZMK_MOD_FLAG_RGUI)) {
-            pos += snprintf(stbuf_modifier + pos, sizeof(stbuf_modifier) - pos, "%s", mod_symbols[3]);
+        for (int i = 0; i < 4; i++) {
+            if (prospector_mod_is_active(mods, order[i])) {
+#if !IS_ENABLED(CONFIG_PROSPECTOR_MODIFIER_OS_MAC)
+                if (pos > 0 && pos < (int)sizeof(stbuf_modifier) - 1) {
+                    pos += snprintf(stbuf_modifier + pos, sizeof(stbuf_modifier) - pos, " ");
+                }
+#endif
+                if (pos < (int)sizeof(stbuf_modifier) - 1) {
+                    pos += snprintf(stbuf_modifier + pos, sizeof(stbuf_modifier) - pos, "%s",
+                                    get_yads_mod_symbol(order[i]));
+                }
+            }
         }
 
         /* Empty string when no modifiers active */
         lv_label_set_text_static(modifier_label, stbuf_modifier);
+    }
+}
+
+void display_update_caps_word(bool active) {
+    cached_caps_word = active;
+    if (!caps_word_badge) {
+        return;
+    }
+    if (active) {
+        lv_obj_clear_flag(caps_word_badge, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(caps_word_badge, LV_OBJ_FLAG_HIDDEN);
     }
 }
 
@@ -1863,6 +1942,7 @@ static void destroy_main_screen_widgets(void) {
         if (kb_bat_bar[i]) { lv_obj_del(kb_bat_bar[i]); kb_bat_bar[i] = NULL; }
     }
     if (modifier_label) { lv_obj_del(modifier_label); modifier_label = NULL; }
+    if (caps_word_badge) { lv_obj_del(caps_word_badge); caps_word_badge = NULL; }
     for (int i = 0; i < 10; i++) {
         if (layer_labels[i]) { lv_obj_del(layer_labels[i]); layer_labels[i] = NULL; }
     }
@@ -1963,12 +2043,8 @@ static void create_main_screen_widgets(void) {
         create_layer_list_widgets(screen_obj, 105);
     }
 
-    modifier_label = lv_label_create(screen_obj);
-    lv_obj_set_style_text_font(modifier_label, &NerdFonts_Regular_40, 0);
-    lv_obj_set_style_text_color(modifier_label, lv_color_white(), 0);
-    lv_obj_set_style_text_letter_space(modifier_label, 10, 0);  /* Space between icons */
-    lv_label_set_text(modifier_label, "");
-    lv_obj_align(modifier_label, LV_ALIGN_TOP_MID, 0, 145);
+    create_yads_caps_word_badge(screen_obj);
+    create_yads_modifier_widget(screen_obj);
 
     /* === Keyboard battery widgets (4 slots, dynamic layout) === */
     static const int16_t kb_x_offsets_2_r[] = {-70, 70, 0, 0};
@@ -2076,6 +2152,7 @@ static void create_main_screen_widgets(void) {
     display_update_connection(usb_ready, ble_connected, ble_bonded, ble_profile);
     display_update_layer(active_layer);
     display_update_modifiers(cached_modifiers);
+    display_update_caps_word(cached_caps_word);
 
     /* Force battery widget reposition based on cached values */
     /* Count how many batteries have non-zero values */
@@ -2123,9 +2200,17 @@ static void ds_custom_slider_drag_cb(lv_event_t *e) {
      * every later swipe and list update return early - a permanent UI
      * lockup. Treat both as a cancelled drag. */
     if (code == LV_EVENT_INDEV_RESET || code == LV_EVENT_PRESS_LOST) {
+        bool commit = (code == LV_EVENT_PRESS_LOST &&
+                       slider_drag_state.active_slider == slider &&
+                       !slider_drag_state.drag_cancelled);
+        int32_t final_val = slider_drag_state.current_value;
         slider_drag_state.active_slider = NULL;
         slider_drag_state.drag_cancelled = false;
         ui_interaction_active = false;
+        if (commit) {
+            lv_slider_set_value(slider, final_val, LV_ANIM_OFF);
+            lv_obj_send_event(slider, LV_EVENT_VALUE_CHANGED, NULL);
+        }
         return;
     }
     lv_indev_t *indev = lv_indev_active();
@@ -2425,6 +2510,9 @@ static void ss_reset_btn_event_cb(lv_event_t *e) {
 
 static void destroy_display_settings_widgets(void) {
     LOG_INF("Destroying display settings widgets...");
+    slider_drag_state.active_slider = NULL;
+    slider_drag_state.drag_cancelled = false;
+    ui_interaction_active = false;
     if (ds_nav_hint) { lv_obj_del(ds_nav_hint); ds_nav_hint = NULL; }
     if (ds_slide_switch) { lv_obj_del(ds_slide_switch); ds_slide_switch = NULL; }
     if (ds_slide_label) { lv_obj_del(ds_slide_label); ds_slide_label = NULL; }
@@ -3613,10 +3701,12 @@ static void swipe_process_timer_cb(lv_timer_t *timer) {
         break;
 
     case SWIPE_DIRECTION_DOUBLE_TAP:
-        /* Double-tap: cycle color palette on Prospector Display */
+        /* Double-tap: cycle color palette on Prospector Display and persist to NVS */
         if (current_screen == SCREEN_PROSPECTOR_DISPLAY) {
             LOG_INF(">>> Prospector Display: cycle palette (double-tap)");
             prospector_layouts_cycle_palette();
+            display_settings_set_palette(prospector_layouts_get_palette());
+            display_settings_save_if_dirty();
         }
         break;
 

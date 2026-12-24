@@ -37,6 +37,37 @@ typedef enum {
 } prospector_layout_t;
 
 /**
+ * @brief Logical modifier identities for configurable display order
+ */
+typedef enum {
+    PROSPECTOR_MOD_GUI = 0,
+    PROSPECTOR_MOD_ALT,
+    PROSPECTOR_MOD_CTRL,
+    PROSPECTOR_MOD_SHIFT,
+} prospector_mod_t;
+
+/**
+ * @brief Resolve CONFIG_PROSPECTOR_MODIFIER_ORDER into 4 modifier slots
+ *
+ * Accepts 4 unique chars from G/A/C/S (case-insensitive).
+ * Falls back to GACS (GUI, Alt, Ctrl, Shift) if malformed or short.
+ */
+void prospector_get_modifier_order(prospector_mod_t out[4]);
+
+/**
+ * @brief Check whether a logical modifier is active in HID modifier flags
+ */
+static inline bool prospector_mod_is_active(uint8_t modifier_flags, prospector_mod_t mod) {
+    switch (mod) {
+    case PROSPECTOR_MOD_CTRL:  return (modifier_flags & 0x11) != 0;
+    case PROSPECTOR_MOD_SHIFT: return (modifier_flags & 0x22) != 0;
+    case PROSPECTOR_MOD_ALT:   return (modifier_flags & 0x44) != 0;
+    case PROSPECTOR_MOD_GUI:   return (modifier_flags & 0x88) != 0;
+    default:                   return false;
+    }
+}
+
+/**
  * @brief Keyboard data for display (from Periodic ADV)
  */
 struct prospector_keyboard_data {
@@ -44,6 +75,7 @@ struct prospector_keyboard_data {
     uint8_t active_layer;
     char current_layer_name[8];
     uint8_t modifier_flags;
+    bool caps_word;
     uint8_t wpm_value;
     uint8_t battery_level;
     uint8_t peripheral_battery[3];
@@ -108,6 +140,18 @@ void prospector_layouts_update(const struct prospector_keyboard_data *data);
  * @brief Cycle the color palette of the current layout
  */
 void prospector_layouts_cycle_palette(void);
+
+/**
+ * @brief Set the color palette across all layouts (clamped 0..3)
+ * @param palette Palette index 0..3
+ */
+void prospector_layouts_set_palette(uint8_t palette);
+
+/**
+ * @brief Get the current color palette index (0..3)
+ * @return Palette index 0..3
+ */
+uint8_t prospector_layouts_get_palette(void);
 
 /**
  * @brief Get the name of a layout style

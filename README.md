@@ -1,12 +1,23 @@
 # Prospector Scanner - ZMK Status Display Device
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v2.2.3-green" alt="Version 2.2.3">
+  <img src="https://img.shields.io/badge/version-v2.2.3--cust-green" alt="Version 2.2.3-cust">
   <img src="https://img.shields.io/badge/ZMK-compatible-blue" alt="ZMK Compatible">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License">
 </p>
 
-**Latest release**: [v2.2.3 Release Notes](docs/RELEASES/v2.2.3/release_notes.md) | [All releases](https://github.com/t-ogura/zmk-config-prospector/releases)
+**Base upstream release**: [v2.2.3 Release Notes](docs/RELEASES/v2.2.3/release_notes.md) | [All upstream releases](https://github.com/t-ogura/zmk-config-prospector/releases)
+
+### What's New in v2.2.3-cust (custom scanner edition)
+
+Built directly on upstream **v2.2.3** with the `prospector-zmk-module` vendored locally at the repository root (`zephyr/module.yml`, `Kconfig`, `src/`, `include/`, `boards/shields/prospector_scanner/`):
+
+- **Local vendored module & clean release defaults**: No external module fetch required (`config/west.yml` pulls ZMK only). Release builds default to `CONFIG_LOG=n` (saves flash), `CONFIG_PROSPECTOR_USE_AMBIENT_LIGHT_SENSOR=n` (no spurious I2C `0x39` polling without an APDS9960), and omit `CONFIG_INPUT_CST816S` in non-touch builds.
+- **Active Keyboard Auto-Switch**: Automatically focuses another tracked keyboard when it begins typing (`CONFIG_PROSPECTOR_AUTO_SWITCH_ACTIVE_KEYBOARD=y`), with a configurable holdoff (`CONFIG_PROSPECTOR_AUTO_SWITCH_HOLDOFF_MS=3000`) so manual selection and active typing are never interrupted.
+- **Caps Word Badge (all 4 layouts)**: Displays a dedicated `CAPS WORD` indicator in YADS, Field, Operator, and Radii whenever `ZMK_STATUS_FLAG_CAPS_WORD` is active.
+- **NVS-Persisted Color Palette**: Double-tapping on Prospector Display cycles the palette and saves it immediately to NVS (`prosp/palette`), with `CONFIG_PROSPECTOR_DEFAULT_PALETTE` (`0-3`) setting the first-boot default.
+- **Display & Touch Rotation (`0/90/180/270`) + Backlight Polarity**: Configure `CONFIG_PROSPECTOR_DISPLAY_ROTATION_{0,90,180,270}` (plus legacy `CONFIG_PROSPECTOR_ROTATE_DISPLAY_180`) to rotate ST7789V output and CST816S touch coordinates/gestures together, and `CONFIG_PROSPECTOR_BACKLIGHT_INVERTED` (`y` active-low for Waveshare 1.69", `n` active-high). *(Note: 0° and 180° portrait modes are `240×280` and clip the 280px-wide landscape-native layouts.)*
+- **Mac-Order & Configurable Modifiers (`GACS`)**: All 4 layouts respect `CONFIG_PROSPECTOR_MODIFIER_ORDER` (default `"GACS"`) and `CONFIG_PROSPECTOR_MODIFIER_OS_MAC` (`CMD`/`OPT`/`CTRL`/`SHFT` & Mac glyphs) / `CONFIG_PROSPECTOR_MODIFIER_OS_GENERIC` (`GUI`/`ALT`/`CTL`/`SFT` & ASCII labels).
 
 ### What's New in v2.2.3 (scanner stability release)
 
@@ -300,14 +311,16 @@ west init -l config
 west update
 
 # Build (non-touch mode)
-west build -b xiao_ble/nrf52840 -s zmk/app -- \
-  -DSHIELD=prospector_scanner \
-  -DZMK_CONFIG="$(pwd)/config"
-
-# Build (touch mode) - see Touch Mode Guide for details
-west build -b xiao_ble/nrf52840 -s zmk/app -- \
+west build -b xiao_ble/nrf52840/zmk -s zmk/app -- \
   -DSHIELD=prospector_scanner \
   -DZMK_CONFIG="$(pwd)/config" \
+  -DZMK_EXTRA_MODULES="$(pwd)"
+
+# Build (touch mode) - see Touch Mode Guide for details
+west build -b xiao_ble/nrf52840/zmk -s zmk/app -- \
+  -DSHIELD=prospector_scanner \
+  -DZMK_CONFIG="$(pwd)/config" \
+  -DZMK_EXTRA_MODULES="$(pwd)" \
   -DEXTRA_CONF_FILE="$(pwd)/config/prospector_scanner_touch.conf"
 
 # Output: build/zephyr/zmk.uf2
@@ -372,7 +385,7 @@ manifest:
     # Add this:
     - name: prospector-zmk-module
       remote: prospector
-      revision: v2.2.2
+      revision: v2.2.3
       path: modules/prospector-zmk-module
 ```
 
@@ -522,8 +535,8 @@ CONFIG_ZMK_DISPLAY=y
 CONFIG_DISPLAY=y
 CONFIG_LVGL=y
 
-# Required LVGL widgets
-CONFIG_LV_USE_BTN=y
+# Required LVGL widgets (LVGL v9)
+CONFIG_LV_USE_BUTTON=y
 CONFIG_LV_USE_SLIDER=y
 CONFIG_LV_USE_SWITCH=y
 
@@ -634,9 +647,9 @@ Best for: Users without APDS9960 sensor, or who prefer manual control.
 # Enable ambient light sensor (requires APDS9960 hardware)
 CONFIG_PROSPECTOR_USE_AMBIENT_LIGHT_SENSOR=y
 
-# Brightness range
+# Brightness range (use _USB / _BATTERY variants only when CONFIG_PROSPECTOR_BATTERY_SUPPORT=y)
 CONFIG_PROSPECTOR_ALS_MIN_BRIGHTNESS=20       # Minimum (dark rooms)
-CONFIG_PROSPECTOR_ALS_MAX_BRIGHTNESS_USB=100  # Maximum (USB power)
+CONFIG_PROSPECTOR_ALS_MAX_BRIGHTNESS=100      # Maximum brightness
 
 # Smooth fade transitions
 CONFIG_PROSPECTOR_BRIGHTNESS_FADE_DURATION_MS=800  # 800ms fade
@@ -699,6 +712,52 @@ CONFIG_LOG_DEFAULT_LEVEL=4
 
 **Production**: Set `CONFIG_LOG=n` to disable logging and reduce firmware size.
 
+### Custom Features (v2.2.3-cust)
+
+#### Active Keyboard Auto-Switch
+
+Automatically switches focus to whichever tracked keyboard begins typing (WPM increase, layer change, modifier, or Caps Word), respecting the active channel filter:
+
+```conf
+CONFIG_PROSPECTOR_AUTO_SWITCH_ACTIVE_KEYBOARD=y
+CONFIG_PROSPECTOR_AUTO_SWITCH_HOLDOFF_MS=3000  # Quiet window after manual select or active typing (500-30000ms)
+```
+
+#### Default Color Palette (NVS-Persisted)
+
+```conf
+CONFIG_PROSPECTOR_DEFAULT_PALETTE=0            # Initial palette on first boot (0-3)
+```
+
+In touch mode, double-tapping on Prospector Display cycles the palette and immediately persists it to NVS flash.
+
+#### Display & Touch Rotation + Backlight Polarity
+
+```conf
+# Choose one orientation (both ST7789V display and CST816S touch rotate together):
+CONFIG_PROSPECTOR_DISPLAY_ROTATION_90=y        # Default: 280x240 landscape (Waveshare 1.69")
+# CONFIG_PROSPECTOR_DISPLAY_ROTATION_270=y     # Inverted 280x240 landscape
+# CONFIG_PROSPECTOR_DISPLAY_ROTATION_0=y       # 240x280 portrait (clips 280px landscape layouts)
+# CONFIG_PROSPECTOR_DISPLAY_ROTATION_180=y     # Inverted 240x280 portrait (clips 280px landscape layouts)
+# Legacy flip (adds 180 degrees to selected orientation):
+# CONFIG_PROSPECTOR_ROTATE_DISPLAY_180=y
+
+# PWM backlight polarity
+CONFIG_PROSPECTOR_BACKLIGHT_INVERTED=y         # y = active-low (Waveshare 1.69"), n = active-high
+```
+
+> **Portrait note**: All 4 status layouts (YADS, Field, Operator, Radii) are designed for `280×240` landscape (`90°` / `270°`). Selecting `0°` or `180°` configures a `240×280` portrait framebuffer and will horizontally clip the 280px-wide layouts.
+
+#### Modifier Order & OS Style
+
+Applies consistently across all 4 layouts (YADS, Field, Operator, Radii):
+
+```conf
+CONFIG_PROSPECTOR_MODIFIER_ORDER="GACS"        # 4 chars using G (GUI), A (Alt), C (Ctrl), S (Shift)
+CONFIG_PROSPECTOR_MODIFIER_OS_MAC=y            # Default: CMD/OPT/CTRL/SHFT & Mac glyphs
+# CONFIG_PROSPECTOR_MODIFIER_OS_GENERIC=y      # Generic: GUI/ALT/CTL/SFT & ASCII labels
+```
+
 ### Complete Configuration Example
 
 ```conf
@@ -718,15 +777,24 @@ CONFIG_PROSPECTOR_MAX_LAYERS=7
 # ===== CHANNEL FILTER (non-touch mode only) =====
 # CONFIG_PROSPECTOR_SCANNER_CHANNEL=0      # 0=all, 1-255=specific channel
 
+# ===== CUSTOM FEATURES (v2.2.3-cust) =====
+CONFIG_PROSPECTOR_AUTO_SWITCH_ACTIVE_KEYBOARD=y
+CONFIG_PROSPECTOR_AUTO_SWITCH_HOLDOFF_MS=3000
+CONFIG_PROSPECTOR_DEFAULT_PALETTE=0
+CONFIG_PROSPECTOR_DISPLAY_ROTATION_90=y
+CONFIG_PROSPECTOR_BACKLIGHT_INVERTED=y
+CONFIG_PROSPECTOR_MODIFIER_ORDER="GACS"
+CONFIG_PROSPECTOR_MODIFIER_OS_MAC=y
+
 # ===== BRIGHTNESS =====
-# Option 1: Fixed brightness (simple)
+# Option 1: Fixed brightness (default in release builds)
 CONFIG_PROSPECTOR_USE_AMBIENT_LIGHT_SENSOR=n
 CONFIG_PROSPECTOR_FIXED_BRIGHTNESS=85
 
 # Option 2: Auto-brightness (requires APDS9960)
 # CONFIG_PROSPECTOR_USE_AMBIENT_LIGHT_SENSOR=y
 # CONFIG_PROSPECTOR_ALS_MIN_BRIGHTNESS=20
-# CONFIG_PROSPECTOR_ALS_MAX_BRIGHTNESS_USB=100
+# CONFIG_PROSPECTOR_ALS_MAX_BRIGHTNESS=100
 # CONFIG_PROSPECTOR_BRIGHTNESS_FADE_DURATION_MS=800
 
 # ===== TIMEOUT =====
@@ -736,7 +804,8 @@ CONFIG_PROSPECTOR_SCANNER_TIMEOUT_BRIGHTNESS=5
 # ===== BATTERY =====
 CONFIG_PROSPECTOR_BATTERY_SUPPORT=n  # Enable if LiPo connected
 
-# ===== LOGGING (optional) =====
+# ===== LOGGING (disabled by default in release builds) =====
+CONFIG_LOG=n
 # CONFIG_LOG=y
 # CONFIG_ZMK_LOG_LEVEL_DBG=y
 ```
@@ -952,7 +1021,7 @@ manifest:
     # Add this:
     - name: prospector-zmk-module
       remote: prospector
-      revision: v2.2.2
+      revision: v2.2.3
       path: modules/prospector-zmk-module
 ```
 
@@ -1032,6 +1101,8 @@ west build -b your_board -- -DSHIELD=your_shield
 - **[Touch Mode Guide](docs/TOUCH_MODE.md)** - Touch panel setup, screen navigation, UI element descriptions
 
 ### Release History
+- **v2.2.3-cust**: Vendored local module, release defaults (`ALS=n`, `LOG=n`), active keyboard auto-switch, Caps Word badge (all 4 layouts), NVS palette persistence, 0/90/180/270° display & touch rotation, backlight polarity Kconfig, Mac/Generic configurable modifier order
+- **[v2.2.3](docs/RELEASES/v2.2.3/release_notes.md)**: Scanner stability release (stack corruption fix, LVGL opacity pulse + 48KB pool, crash recovery + watchdog, auto-brightness boot restore, `CENTRAL_SIDE="AUX"`)
 - **[v2.2.0](docs/RELEASES/v2.2.0/release_notes.md)** (2026-04): New layouts, BLE ADV rebuild, version protocol, stability improvements
 - **[v2.1.0](docs/RELEASES/v2.1.0/release_notes.md)** (2026-01): Zephyr 4.x, improved responsiveness, layer slide mode
 - **[v2.0.0](docs/RELEASES/v2.0.0/release_notes.md)** (2025-11): Touch support, USB display fix, thread safety
@@ -1166,7 +1237,7 @@ Shows technical information overlaid on screen. **Disable for production** (`=n`
 
 ## Roadmap
 
-Future development may include Periodic Advertising (v2 protocol) for improved power efficiency. See [CLAUDE.md](CLAUDE.md) for technical design notes.
+Future development may include Periodic Advertising (v2 protocol) for improved power efficiency. See `Kconfig` and `docs/` for configuration references and release notes.
 
 ---
 
@@ -1223,4 +1294,4 @@ For major changes, please open an issue first to discuss what you would like to 
 
 **Questions?** Open an [issue](https://github.com/t-ogura/zmk-config-prospector/issues) or join [ZMK Discord](https://zmk.dev/community/discord/invite).
 
-**Prospector Scanner v2.2.2** - ZMK Status Display Device
+**Prospector Scanner v2.2.3-cust** - ZMK Status Display Device

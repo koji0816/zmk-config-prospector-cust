@@ -11,12 +11,16 @@
  */
 
 #include "radii_layout.h"
+#include "prospector_layouts.h"
 #include "fonts_carrefinho.h"
 #include "fonts.h"
+#include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <math.h>
 #include <string.h>
 #include <stdio.h>
+
+LV_FONT_DECLARE(lv_font_montserrat_12);
 
 LOG_MODULE_REGISTER(radii_layout, CONFIG_ZMK_LOG_LEVEL);
 
@@ -118,6 +122,19 @@ static uint8_t current_layer_count = 6;
 /* Modifier panel */
 static lv_obj_t *mod_panel = NULL;
 static lv_obj_t *mod_labels[4] = {NULL};
+static prospector_mod_t mod_order[4];
+static lv_obj_t *caps_word_badge = NULL;
+
+/* Cached dynamic state for palette re-application & change detection */
+static struct {
+    uint8_t modifier_flags;
+    bool caps_word;
+    uint8_t bat_left;
+    bool bat_left_ok;
+    uint8_t bat_right;
+    bool bat_right_ok;
+    bool initialized;
+} radii_cached = {0};
 
 /* Battery panel */
 static lv_obj_t *bat_panel = NULL;
@@ -237,8 +254,30 @@ static void create_left_panel(lv_obj_t *parent) {
     current_layer_count = 6;
 }
 
+static const char *get_radii_mod_symbol(prospector_mod_t mod) {
+#if IS_ENABLED(CONFIG_PROSPECTOR_MODIFIER_OS_MAC)
+    switch (mod) {
+    case PROSPECTOR_MOD_GUI:   return SYMBOL_COMMAND;
+    case PROSPECTOR_MOD_ALT:   return SYMBOL_OPTION;
+    case PROSPECTOR_MOD_CTRL:  return SYMBOL_CONTROL;
+    case PROSPECTOR_MOD_SHIFT: return SYMBOL_SHIFT;
+    default:                   return "";
+    }
+#else
+    switch (mod) {
+    case PROSPECTOR_MOD_GUI:   return "GUI";
+    case PROSPECTOR_MOD_ALT:   return "ALT";
+    case PROSPECTOR_MOD_CTRL:  return "CTL";
+    case PROSPECTOR_MOD_SHIFT: return "SFT";
+    default:                   return "";
+    }
+#endif
+}
+
 static void create_modifier_panel(lv_obj_t *parent) {
     const radii_color_palette_t *p = &color_palettes[current_palette];
+
+    prospector_get_modifier_order(mod_order);
 
     /* Modifier panel: 108x178, BOTTOM_RIGHT aligned with (0, -62) offset */
     mod_panel = lv_obj_create(parent);
@@ -251,27 +290,51 @@ static void create_modifier_panel(lv_obj_t *parent) {
     lv_obj_set_style_pad_all(mod_panel, 0, LV_PART_MAIN);
     lv_obj_clear_flag(mod_panel, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* 2x2 grid of modifier symbols - Mac style (⌘, ⌥, ⌃, ⇧) */
-    /* Adjusted positions for symbol font centering */
+    /* 2x2 grid of modifiers in configured order */
+#if IS_ENABLED(CONFIG_PROSPECTOR_MODIFIER_OS_MAC)
     static const int32_t mod_positions[4][2] = {
-        {18, 24}, {56, 24},   /* Row 1: CMD, OPT */
-        {18, 62}, {56, 62}    /* Row 2: CTRL, SHIFT */
+        {18, 24}, {56, 24},
+        {18, 62}, {56, 62}
     };
-    /* Order: CMD (GUI), OPT (ALT), CTRL, SHIFT */
-    static const char *mod_symbols[] = {
-        SYMBOL_COMMAND,   /* ⌘ GUI */
-        SYMBOL_OPTION,    /* ⌥ ALT */
-        SYMBOL_CONTROL,   /* ⌃ CTRL */
-        SYMBOL_SHIFT      /* ⇧ SHIFT */
+#else
+    static const int32_t mod_positions[4][2] = {
+        {8, 28}, {56, 28},
+        {8, 66}, {56, 66}
     };
+#endif
 
     for (int i = 0; i < 4; i++) {
         mod_labels[i] = lv_label_create(mod_panel);
-        lv_label_set_text(mod_labels[i], mod_symbols[i]);
+        lv_label_set_text(mod_labels[i], get_radii_mod_symbol(mod_order[i]));
+#if IS_ENABLED(CONFIG_PROSPECTOR_MODIFIER_OS_MAC)
         lv_obj_set_style_text_font(mod_labels[i], &Symbols_Semibold_32, LV_PART_MAIN);
+#else
+        lv_obj_set_width(mod_labels[i], 44);
+        lv_obj_set_style_text_align(mod_labels[i], LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+        lv_obj_set_style_text_font(mod_labels[i], &DINishCondensed_SemiBold_22, LV_PART_MAIN);
+#endif
         lv_obj_set_style_text_color(mod_labels[i], lv_color_hex(p->mod_inactive), LV_PART_MAIN);
         lv_obj_set_pos(mod_labels[i], mod_positions[i][0], mod_positions[i][1]);
     }
+
+    /* Pre-created static Caps Word badge in bottom section of mod_panel */
+    caps_word_badge = lv_obj_create(mod_panel);
+    lv_obj_set_size(caps_word_badge, 84, 20);
+    lv_obj_align(caps_word_badge, LV_ALIGN_BOTTOM_MID, 0, -16);
+    lv_obj_set_style_bg_color(caps_word_badge, lv_color_hex(0xFFBF00), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(caps_word_badge, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(caps_word_badge, 6, LV_PART_MAIN);
+    lv_obj_set_style_border_width(caps_word_badge, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(caps_word_badge, 0, LV_PART_MAIN);
+    lv_obj_clear_flag(caps_word_badge, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *cw_lbl = lv_label_create(caps_word_badge);
+    lv_label_set_text_static(cw_lbl, "CAPS WORD");
+    lv_obj_set_style_text_font(cw_lbl, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_set_style_text_color(cw_lbl, lv_color_hex(0x000000), LV_PART_MAIN);
+    lv_obj_center(cw_lbl);
+
+    lv_obj_add_flag(caps_word_badge, LV_OBJ_FLAG_HIDDEN);
 }
 
 static lv_obj_t *create_arc(lv_obj_t *parent, int size, int x, int y, int width) {
@@ -324,21 +387,22 @@ static void create_battery_panel(lv_obj_t *parent) {
 static void update_modifiers(uint8_t flags) {
     const radii_color_palette_t *p = &color_palettes[current_palette];
 
-    /* Order: CMD (GUI), OPT (ALT), CTRL, SHIFT (indices 0-3) */
-    /* HID flags: bit 0/4=Ctrl, bit 1/5=Shift, bit 2/6=Alt, bit 3/7=GUI */
-    bool mods[4] = {
-        (flags & 0x88) != 0,  /* GUI */
-        (flags & 0x44) != 0,  /* ALT */
-        (flags & 0x11) != 0,  /* CTRL */
-        (flags & 0x22) != 0,  /* SHIFT */
-    };
-
     for (int i = 0; i < 4; i++) {
         if (mod_labels[i]) {
-            lv_color_t color = mods[i] ? lv_color_hex(p->mod_active)
-                                       : lv_color_hex(p->mod_inactive);
+            bool active = prospector_mod_is_active(flags, mod_order[i]);
+            lv_color_t color = active ? lv_color_hex(p->mod_active)
+                                      : lv_color_hex(p->mod_inactive);
             lv_obj_set_style_text_color(mod_labels[i], color, LV_PART_MAIN);
         }
+    }
+}
+
+static void update_caps_word(bool active) {
+    if (!caps_word_badge) return;
+    if (active) {
+        lv_obj_clear_flag(caps_word_badge, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(caps_word_badge, LV_OBJ_FLAG_HIDDEN);
     }
 }
 
@@ -383,10 +447,14 @@ static void apply_palette(void) {
         lv_obj_set_style_bg_color(mod_panel, lv_color_hex(p->mod_panel_bg), LV_PART_MAIN);
     }
 
-    /* Update modifier labels (inactive color for now) */
-    for (int i = 0; i < 4; i++) {
-        if (mod_labels[i]) {
-            lv_obj_set_style_text_color(mod_labels[i], lv_color_hex(p->mod_inactive), LV_PART_MAIN);
+    /* Update modifier labels */
+    if (radii_cached.initialized) {
+        update_modifiers(radii_cached.modifier_flags);
+    } else {
+        for (int i = 0; i < 4; i++) {
+            if (mod_labels[i]) {
+                lv_obj_set_style_text_color(mod_labels[i], lv_color_hex(p->mod_inactive), LV_PART_MAIN);
+            }
         }
     }
 
@@ -398,9 +466,19 @@ static void apply_palette(void) {
     /* Update battery arc colors */
     if (bat_arc_left) {
         lv_obj_set_style_arc_color(bat_arc_left, lv_color_hex(p->arc_bg), LV_PART_MAIN);
+        if (radii_cached.initialized) {
+            update_battery(bat_arc_left, radii_cached.bat_left, radii_cached.bat_left_ok);
+        }
     }
     if (bat_arc_right) {
         lv_obj_set_style_arc_color(bat_arc_right, lv_color_hex(p->arc_bg), LV_PART_MAIN);
+        if (radii_cached.initialized) {
+            update_battery(bat_arc_right, radii_cached.bat_right, radii_cached.bat_right_ok);
+        }
+    }
+
+    if (parent_screen) {
+        lv_obj_invalidate(parent_screen);
     }
 
     LOG_INF("Applied palette: %s", p->name);
@@ -415,6 +493,7 @@ lv_obj_t *radii_layout_create(lv_obj_t *parent) {
     }
 
     parent_screen = parent;
+    memset(&radii_cached, 0, sizeof(radii_cached));
 
     /* Set parent background to black */
     lv_obj_set_style_bg_color(parent, lv_color_hex(0x000000), LV_PART_MAIN);
@@ -433,7 +512,10 @@ lv_obj_t *radii_layout_create(lv_obj_t *parent) {
 void radii_layout_update(uint8_t active_layer, const char *layer_name,
                         uint8_t battery_level, bool battery_connected,
                         uint8_t peripheral_battery, bool peripheral_connected,
-                        uint8_t modifier_flags, bool usb_connected, uint8_t ble_profile) {
+                        uint8_t modifier_flags, bool caps_word,
+                        bool usb_connected, uint8_t ble_profile) {
+    ARG_UNUSED(usb_connected);
+    ARG_UNUSED(ble_profile);
     if (!layout_created) return;
 
     /* Layer count from config */
@@ -480,6 +562,19 @@ void radii_layout_update(uint8_t active_layer, const char *layer_name,
     /* Update modifiers */
     update_modifiers(modifier_flags);
 
+    /* Update Caps Word badge */
+    if (!radii_cached.initialized || caps_word != radii_cached.caps_word) {
+        update_caps_word(caps_word);
+    }
+
+    radii_cached.modifier_flags = modifier_flags;
+    radii_cached.caps_word = caps_word;
+    radii_cached.bat_left = battery_level;
+    radii_cached.bat_left_ok = battery_connected;
+    radii_cached.bat_right = peripheral_battery;
+    radii_cached.bat_right_ok = peripheral_connected;
+    radii_cached.initialized = true;
+
     /* Force LVGL to redraw updated widgets */
     if (parent_screen) {
         lv_obj_invalidate(parent_screen);
@@ -499,8 +594,10 @@ void radii_layout_destroy(void) {
     wheel_image = NULL;
     layer_label = NULL;
     for (int i = 0; i < 4; i++) mod_labels[i] = NULL;
+    caps_word_badge = NULL;
     bat_arc_left = NULL;
     bat_arc_right = NULL;
+    memset(&radii_cached, 0, sizeof(radii_cached));
 
     parent_screen = NULL;
     layout_created = false;
@@ -515,6 +612,16 @@ void radii_layout_cycle_palette(void) {
 
     current_palette = (current_palette + 1) % PALETTE_COUNT;
     apply_palette();
+}
+
+void radii_layout_set_palette(uint8_t palette) {
+    if (palette >= PALETTE_COUNT) {
+        palette = PALETTE_COUNT - 1;
+    }
+    current_palette = palette;
+    if (layout_created) {
+        apply_palette();
+    }
 }
 
 uint8_t radii_layout_get_palette(void) {

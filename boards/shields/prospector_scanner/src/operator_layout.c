@@ -8,12 +8,15 @@
  */
 
 #include "operator_layout.h"
+#include "prospector_layouts.h"
 #include "display_settings.h"
 #include "fonts_carrefinho.h"
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <string.h>
 #include <stdio.h>
+
+LV_FONT_DECLARE(lv_font_montserrat_12);
 
 LOG_MODULE_REGISTER(operator_layout, CONFIG_ZMK_LOG_LEVEL);
 
@@ -171,8 +174,12 @@ static lv_obj_t *layout_container = NULL;
 /* Modifier indicator widgets */
 static struct {
     lv_obj_t *container;
-    lv_obj_t *labels[4];  /* CTRL, ALT, SHIFT, GUI */
+    lv_obj_t *labels[4];
+    prospector_mod_t order[4];
 } modifier_widgets;
+
+/* Pre-created static Caps Word badge (toggled via LV_OBJ_FLAG_HIDDEN) */
+static lv_obj_t *caps_word_badge = NULL;
 
 /* WPM meter widgets */
 static struct {
@@ -255,6 +262,7 @@ static struct {
     bool peripheral_connected[OPERATOR_MAX_PERIPHERALS];
     uint8_t wpm;
     uint8_t modifier_flags;
+    bool caps_word;
     bool usb_connected;
     uint8_t ble_profile;
     bool ble_connected;
@@ -274,13 +282,33 @@ static char op_stbuf_bat_bar[MAX_BAR_BATTERIES][4] = {{"-"}, {"-"}, {"-"}, {"-"}
 
 /* ========== Modifier Indicator ========== */
 
-static const char *modifier_texts[] = {"CTRL", "ALT", "SHFT", "GUI"};
+static const char *get_operator_mod_label(prospector_mod_t mod) {
+#if IS_ENABLED(CONFIG_PROSPECTOR_MODIFIER_OS_MAC)
+    switch (mod) {
+    case PROSPECTOR_MOD_GUI:   return "CMD";
+    case PROSPECTOR_MOD_ALT:   return "OPT";
+    case PROSPECTOR_MOD_CTRL:  return "CTRL";
+    case PROSPECTOR_MOD_SHIFT: return "SHFT";
+    default:                   return "";
+    }
+#else
+    switch (mod) {
+    case PROSPECTOR_MOD_GUI:   return "GUI";
+    case PROSPECTOR_MOD_ALT:   return "ALT";
+    case PROSPECTOR_MOD_CTRL:  return "CTL";
+    case PROSPECTOR_MOD_SHIFT: return "SFT";
+    default:                   return "";
+    }
+#endif
+}
 
 /* Separator objects stored for palette updates */
 static lv_obj_t *mod_separators[3] = {NULL};
 
 static void create_modifier_indicator(lv_obj_t *parent) {
     const operator_color_palette_t *p = &color_palettes[current_palette];
+
+    prospector_get_modifier_order(modifier_widgets.order);
 
     modifier_widgets.container = lv_obj_create(parent);
     lv_obj_set_size(modifier_widgets.container, 230, 24);  /* Original: 230x24 */
@@ -295,7 +323,8 @@ static void create_modifier_indicator(lv_obj_t *parent) {
 
     for (int i = 0; i < 4; i++) {
         modifier_widgets.labels[i] = lv_label_create(modifier_widgets.container);
-        lv_label_set_text(modifier_widgets.labels[i], modifier_texts[i]);
+        lv_label_set_text(modifier_widgets.labels[i],
+                          get_operator_mod_label(modifier_widgets.order[i]));
         lv_obj_set_style_text_font(modifier_widgets.labels[i], &FG_Medium_20, LV_PART_MAIN);
         lv_obj_set_style_text_color(modifier_widgets.labels[i],
                                     lv_color_hex(p->mod_inactive), LV_PART_MAIN);
@@ -317,23 +346,51 @@ static void create_modifier_indicator(lv_obj_t *parent) {
 static void update_modifier_indicator(uint8_t modifier_flags) {
     const operator_color_palette_t *p = &color_palettes[current_palette];
 
-    bool mods[4] = {
-        (modifier_flags & 0x11) != 0,  /* CTRL (bit 0 or 4) */
-        (modifier_flags & 0x44) != 0,  /* ALT (bit 2 or 6) */
-        (modifier_flags & 0x22) != 0,  /* SHIFT (bit 1 or 5) */
-        (modifier_flags & 0x88) != 0,  /* GUI (bit 3 or 7) */
-    };
-
     for (int i = 0; i < 4; i++) {
-        lv_color_t color = mods[i] ? lv_color_hex(p->mod_active)
-                                   : lv_color_hex(p->mod_inactive);
+        bool active = prospector_mod_is_active(modifier_flags, modifier_widgets.order[i]);
+        lv_color_t color = active ? lv_color_hex(p->mod_active)
+                                  : lv_color_hex(p->mod_inactive);
         lv_obj_set_style_text_color(modifier_widgets.labels[i], color, LV_PART_MAIN);
+    }
+}
+
+/* ========== Caps Word Badge ========== */
+
+static void create_caps_word_badge(lv_obj_t *parent) {
+    /* Centered in the clean 22px band (y=148..170) between layer dots and battery/output */
+    caps_word_badge = lv_obj_create(parent);
+    lv_obj_set_size(caps_word_badge, 86, 16);
+    lv_obj_align(caps_word_badge, LV_ALIGN_TOP_MID, 0, 151);
+    lv_obj_set_style_bg_color(caps_word_badge, lv_color_hex(DISPLAY_COLOR_MOD_CAPS_WORD), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(caps_word_badge, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(caps_word_badge, 4, LV_PART_MAIN);
+    lv_obj_set_style_border_width(caps_word_badge, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(caps_word_badge, 0, LV_PART_MAIN);
+    lv_obj_clear_flag(caps_word_badge, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *lbl = lv_label_create(caps_word_badge);
+    lv_label_set_text_static(lbl, "CAPS WORD");
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(0x000000), LV_PART_MAIN);
+    lv_obj_center(lbl);
+
+    lv_obj_add_flag(caps_word_badge, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void update_caps_word_badge(bool active) {
+    if (!caps_word_badge) return;
+    if (active) {
+        lv_obj_clear_flag(caps_word_badge, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(caps_word_badge, LV_OBJ_FLAG_HIDDEN);
     }
 }
 
 /* ========== WPM Meter with Layer Name ========== */
 
 static void create_wpm_meter(lv_obj_t *parent) {
+    const operator_color_palette_t *p = &color_palettes[current_palette];
+
     wpm_widgets.container = lv_obj_create(parent);
     lv_obj_set_size(wpm_widgets.container, 260, 90);  /* Original: 260x90 */
     lv_obj_set_pos(wpm_widgets.container, 10, 42);    /* Original: x=10, y=42 */
@@ -353,7 +410,7 @@ static void create_wpm_meter(lv_obj_t *parent) {
         lv_obj_set_size(wpm_widgets.bars[i], bar_width, bar_height);
         lv_obj_set_pos(wpm_widgets.bars[i], start_x + i * (bar_width + bar_gap), 0);
         lv_obj_set_style_bg_color(wpm_widgets.bars[i],
-                                  lv_color_hex(DISPLAY_COLOR_WPM_BAR_INACTIVE), LV_PART_MAIN);
+                                  lv_color_hex(p->wpm_bar_inactive), LV_PART_MAIN);
         lv_obj_set_style_bg_opa(wpm_widgets.bars[i], LV_OPA_COVER, LV_PART_MAIN);
         lv_obj_set_style_border_width(wpm_widgets.bars[i], 0, LV_PART_MAIN);
         lv_obj_set_style_radius(wpm_widgets.bars[i], 1, LV_PART_MAIN);
@@ -374,7 +431,7 @@ static void create_wpm_meter(lv_obj_t *parent) {
     lv_label_set_text(wpm_widgets.wpm_label, "0");
     lv_obj_set_style_text_font(wpm_widgets.wpm_label, &FR_Medium_32, LV_PART_MAIN);
     lv_obj_set_style_text_color(wpm_widgets.wpm_label,
-                                lv_color_hex(DISPLAY_COLOR_WPM_TEXT), LV_PART_MAIN);
+                                lv_color_hex(p->wpm_text), LV_PART_MAIN);
     lv_obj_set_style_bg_color(wpm_widgets.wpm_label, lv_color_hex(0x000000), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(wpm_widgets.wpm_label, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_pad_hor(wpm_widgets.wpm_label, 6, LV_PART_MAIN);
@@ -386,7 +443,7 @@ static void create_wpm_meter(lv_obj_t *parent) {
     lv_label_set_text(wpm_widgets.layer_label, "");
     lv_obj_set_style_text_font(wpm_widgets.layer_label, &DINishExpanded_Light_36, LV_PART_MAIN);
     lv_obj_set_style_text_color(wpm_widgets.layer_label,
-                                lv_color_hex(DISPLAY_COLOR_LAYER_TEXT), LV_PART_MAIN);
+                                lv_color_hex(p->layer_text), LV_PART_MAIN);
     lv_obj_set_style_bg_color(wpm_widgets.layer_label, lv_color_hex(0x000000), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(wpm_widgets.layer_label, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_pad_hor(wpm_widgets.layer_label, 8, LV_PART_MAIN);
@@ -426,6 +483,8 @@ static void update_wpm_meter(uint8_t wpm, const char *layer_name) {
 /* ========== Layer Display (Dots) ========== */
 
 static void create_layer_display(lv_obj_t *parent) {
+    const operator_color_palette_t *p = &color_palettes[current_palette];
+
     layer_widgets.container = lv_obj_create(parent);
     lv_obj_set_size(layer_widgets.container, 260, 6);  /* Original: 260x6 */
     lv_obj_set_pos(layer_widgets.container, 10, 142);  /* Original: x=10, y=142 */
@@ -438,7 +497,7 @@ static void create_layer_display(lv_obj_t *parent) {
     for (int i = 0; i < LAYER_DOT_MAX; i++) {
         layer_widgets.dots[i] = lv_obj_create(layer_widgets.container);
         lv_obj_set_style_bg_color(layer_widgets.dots[i],
-                                  lv_color_hex(DISPLAY_COLOR_LAYER_DOT_INACTIVE), LV_PART_MAIN);
+                                  lv_color_hex(p->layer_dot_inactive), LV_PART_MAIN);
         lv_obj_set_style_bg_opa(layer_widgets.dots[i], LV_OPA_COVER, LV_PART_MAIN);
         lv_obj_set_style_border_width(layer_widgets.dots[i], 0, LV_PART_MAIN);
         lv_obj_set_style_radius(layer_widgets.dots[i], 2, LV_PART_MAIN);
@@ -957,6 +1016,8 @@ static void update_ble_slot_animation(uint8_t ble_profile, ble_profile_state_t n
 }
 
 static void create_output_indicator(lv_obj_t *parent) {
+    const operator_color_palette_t *p = &color_palettes[current_palette];
+
     output_widgets.container = lv_obj_create(parent);
     lv_obj_set_size(output_widgets.container, 116, 62);  /* Original: 116x62 */
     lv_obj_set_pos(output_widgets.container, 148, 170);  /* Original: x=148, y=170 */
@@ -971,7 +1032,7 @@ static void create_output_indicator(lv_obj_t *parent) {
     lv_obj_set_style_bg_opa(output_widgets.usb_box, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_border_width(output_widgets.usb_box, 2, LV_PART_MAIN);
     lv_obj_set_style_border_color(output_widgets.usb_box,
-                                  lv_color_hex(DISPLAY_COLOR_USB_INACTIVE_BG), LV_PART_MAIN);
+                                  lv_color_hex(p->usb_inactive_bg), LV_PART_MAIN);
     lv_obj_set_style_radius(output_widgets.usb_box, 6, LV_PART_MAIN);
     lv_obj_set_style_pad_all(output_widgets.usb_box, 0, LV_PART_MAIN);
 
@@ -979,7 +1040,7 @@ static void create_output_indicator(lv_obj_t *parent) {
     lv_label_set_text(output_widgets.usb_label, "USB");
     lv_obj_set_style_text_font(output_widgets.usb_label, &FG_Medium_20, LV_PART_MAIN);
     lv_obj_set_style_text_color(output_widgets.usb_label,
-                                lv_color_hex(DISPLAY_COLOR_USB_INACTIVE_BG), LV_PART_MAIN);
+                                lv_color_hex(p->usb_inactive_bg), LV_PART_MAIN);
     lv_obj_center(output_widgets.usb_label);
     lv_obj_set_style_translate_y(output_widgets.usb_label, 1, LV_PART_MAIN);
 
@@ -990,7 +1051,7 @@ static void create_output_indicator(lv_obj_t *parent) {
     lv_obj_set_style_bg_opa(output_widgets.ble_box, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_border_width(output_widgets.ble_box, 2, LV_PART_MAIN);
     lv_obj_set_style_border_color(output_widgets.ble_box,
-                                  lv_color_hex(DISPLAY_COLOR_BLE_INACTIVE_BG), LV_PART_MAIN);
+                                  lv_color_hex(p->ble_inactive_bg), LV_PART_MAIN);
     lv_obj_set_style_radius(output_widgets.ble_box, 6, LV_PART_MAIN);
     lv_obj_set_style_pad_all(output_widgets.ble_box, 0, LV_PART_MAIN);
 
@@ -998,7 +1059,7 @@ static void create_output_indicator(lv_obj_t *parent) {
     lv_label_set_text(output_widgets.ble_label, "BLE");
     lv_obj_set_style_text_font(output_widgets.ble_label, &FG_Medium_20, LV_PART_MAIN);
     lv_obj_set_style_text_color(output_widgets.ble_label,
-                                lv_color_hex(DISPLAY_COLOR_BLE_INACTIVE_BG), LV_PART_MAIN);
+                                lv_color_hex(p->ble_inactive_bg), LV_PART_MAIN);
     lv_obj_center(output_widgets.ble_label);
     lv_obj_set_style_translate_y(output_widgets.ble_label, 1, LV_PART_MAIN);
 
@@ -1012,7 +1073,7 @@ static void create_output_indicator(lv_obj_t *parent) {
         lv_obj_set_size(output_widgets.slot_boxes[i], slot_width, 29);
         lv_obj_set_pos(output_widgets.slot_boxes[i], i * (slot_width + slot_spacing), slot_y);
         lv_obj_set_style_bg_color(output_widgets.slot_boxes[i],
-                                  lv_color_hex(DISPLAY_COLOR_SLOT_INACTIVE_BG), LV_PART_MAIN);
+                                  lv_color_hex(p->slot_inactive_bg), LV_PART_MAIN);
         lv_obj_set_style_bg_opa(output_widgets.slot_boxes[i], LV_OPA_COVER, LV_PART_MAIN);
         lv_obj_set_style_radius(output_widgets.slot_boxes[i], 6, LV_PART_MAIN);
         lv_obj_set_style_border_width(output_widgets.slot_boxes[i], 0, LV_PART_MAIN);
@@ -1133,6 +1194,7 @@ lv_obj_t *operator_layout_create(lv_obj_t *parent) {
     create_modifier_indicator(layout_container);
     create_wpm_meter(layout_container);
     create_layer_display(layout_container);
+    create_caps_word_badge(layout_container);
     /* Battery: start with circles (2 batteries), will switch to bars if needed */
     create_battery_circles(layout_container);
     battery_widgets.mode = BATTERY_MODE_CIRCLES;
@@ -1147,7 +1209,7 @@ void operator_layout_update(uint8_t active_layer, const char *layer_name,
                            uint8_t battery_level, bool battery_connected,
                            const uint8_t peripheral_battery[OPERATOR_MAX_PERIPHERALS],
                            const bool peripheral_connected[OPERATOR_MAX_PERIPHERALS],
-                           uint8_t wpm, uint8_t modifier_flags,
+                           uint8_t wpm, uint8_t modifier_flags, bool caps_word,
                            bool usb_connected, uint8_t ble_profile,
                            bool ble_connected, bool ble_bonded) {
     if (layout_container == NULL) {
@@ -1158,6 +1220,12 @@ void operator_layout_update(uint8_t active_layer, const char *layer_name,
     if (!cached_state.initialized || modifier_flags != cached_state.modifier_flags) {
         update_modifier_indicator(modifier_flags);
         cached_state.modifier_flags = modifier_flags;
+    }
+
+    /* Only update Caps Word badge if changed */
+    if (!cached_state.initialized || caps_word != cached_state.caps_word) {
+        update_caps_word_badge(caps_word);
+        cached_state.caps_word = caps_word;
     }
 
     /* Only update WPM/layer if changed */
@@ -1260,10 +1328,11 @@ void operator_layout_destroy(void) {
     /* Reset cached state */
     memset(&cached_state, 0, sizeof(cached_state));
 
-    /* Clear separator pointers */
+    /* Clear separator and Caps Word pointers */
     for (int i = 0; i < 3; i++) {
         mod_separators[i] = NULL;
     }
+    caps_word_badge = NULL;
 
     /* Clear battery widget pointers (container deleted with layout_container) */
     battery_widgets.container = NULL;
@@ -1367,6 +1436,7 @@ static void apply_palette(void) {
     uint8_t saved_active_layer = cached_state.active_layer;
     uint8_t saved_wpm = cached_state.wpm;
     uint8_t saved_modifier_flags = cached_state.modifier_flags;
+    bool saved_caps_word = cached_state.caps_word;
     uint8_t saved_battery_level = cached_state.battery_level;
     bool saved_battery_connected = cached_state.battery_connected;
     uint8_t saved_peripheral_battery[OPERATOR_MAX_PERIPHERALS];
@@ -1395,6 +1465,7 @@ static void apply_palette(void) {
 
     /* Re-apply current state with new colors */
     update_modifier_indicator(saved_modifier_flags);
+    update_caps_word_badge(saved_caps_word);
     update_wpm_meter(saved_wpm, saved_layer_name);
     update_layer_display(saved_active_layer);
     if (battery_widgets.mode == BATTERY_MODE_BARS) {
@@ -1411,6 +1482,7 @@ static void apply_palette(void) {
     cached_state.active_layer = saved_active_layer;
     cached_state.wpm = saved_wpm;
     cached_state.modifier_flags = saved_modifier_flags;
+    cached_state.caps_word = saved_caps_word;
     cached_state.battery_level = saved_battery_level;
     cached_state.battery_connected = saved_battery_connected;
     memcpy(cached_state.peripheral_battery, saved_peripheral_battery,
@@ -1432,6 +1504,16 @@ void operator_layout_cycle_palette(void) {
 
     current_palette = (current_palette + 1) % PALETTE_COUNT;
     apply_palette();
+}
+
+void operator_layout_set_palette(uint8_t palette) {
+    if (palette >= PALETTE_COUNT) {
+        palette = PALETTE_COUNT - 1;
+    }
+    current_palette = palette;
+    if (layout_container != NULL) {
+        apply_palette();
+    }
 }
 
 uint8_t operator_layout_get_palette(void) {
